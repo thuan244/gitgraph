@@ -1,0 +1,85 @@
+/* A dense table: the graph is easier to follow when rows are close together,
+   and more of the history fits on screen. */
+.commit-list > listview > row {
+  min-height: 24px;
+  padding: 0;
+}
+
+.commit-list > listview > row > cell {
+  padding: 0 6px;
+}
+
+.ref-chip {
+  border-radius: 999px;
+  padding: 0 8px 0 5px;
+  font-size: 0.82em;
+  border: 1px solid alpha(currentColor, 0.28);
+  background: alpha(currentColor, 0.10);
+}
+
+.ref-chip-icon {
+  -gtk-icon-size: 12px;
+  opacity: 0.8;
+}
+
+.ref-chip-count {
+  font-size: 0.92em;
+  opacity: 0.75;
+}
+
+.ref-local  { color: @accent_color; }
+.ref-remote { color: #9141ac; }
+.ref-tag    { color: #a06800; }
+.ref-stash  { color: #1a7f5a; }
+
+/* GTK CSS has no way to ask which colour scheme is active, so the window
+   carries it as a class. */
+.nwgg-dark .ref-remote { color: #dc8add; }
+.nwgg-dark .ref-tag    { color: #f5c211; }
+.nwgg-dark .ref-stash  { color: #57e389; }
+
+.ref-head { font-weight: 700; }
+
+.row-uncommitted { font-style: italic; }
+.row-stash { font-style: italic; opacity: 0.9; }
+
+/* The commit message scrolls independently of the file list below it. */
+.commit-body-scroller {
+  border-top: 1px solid alpha(currentColor, 0.10);
+  border-bottom: 1px solid alpha(currentColor, 0.10);
+  margin-top: 6px;
+}
+
+.commit-body {
+  padding: 6px 0;
+}
+
+/* Header buttons carry their name under the icon: six similar arrows are hard
+   to tell apart from the picture alone. */
+.tool-button {
+  padding: 3px 10px 2px 10px;
+}
+
+.tool-caption {
+  font-size: 0.72em;
+  opacity: 0.8;
+  margin-top: -2px;
+}
+
+/* Staging: a file with changes still outside the index reads lighter, so the
+   set about to become a commit stands out from the set that will not. */
+.stage-toggle {
+  padding: 0 2px;
+  min-width: 20px;
+  min-height: 20px;
+}
+
+.file-unstaged {
+  opacity: 0.62;
+}
+
+/* The branch already checked out, in the switcher's list. */
+.branch-current {
+  font-weight: 700;
+  color: @accent_color;
+}

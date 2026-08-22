@@ -1,0 +1,24 @@
+[package]
+name = "gg-app"
+description = "The nw-git-graph window."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "gg_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nw-git-graph"
+path = "src/main.rs"
+
+[dependencies]
+gg-core.workspace = true
+# Feature gates match what Fedora 44 ships: GTK 4.22, libadwaita 1.9,
+# GtkSourceView 5.20.
+gtk = { package = "gtk4", version = "0.11", features = ["v4_22"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_9"] }
+sourceview5 = { version = "0.11", features = ["v5_18"] }
+async-channel = "2"

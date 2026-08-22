@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.nwgg.GitGraph</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+
+  <name>Git Graph</name>
+  <summary>Browse a repository's commit graph</summary>
+
+  <developer id="dev.nwgg">
+    <name>nw-git-graph</name>
+  </developer>
+
+  <url type="homepage">https://github.com/thuanhoang/nw-git-graph</url>
+  <url type="bugtracker">https://github.com/thuanhoang/nw-git-graph/issues</url>
+
+  <description>
+    <p>
+      A native commit-graph browser for Git. One window: pick a repository and
+      the graph is there, with branches, tags and stashes labelled on it and
+      uncommitted changes at the top.
+    </p>
+    <p>
+      It talks to the git command directly, so your hooks, config, credential
+      helper and ssh-agent all apply, and worktrees, submodules and LFS keep
+      working. There is no account, no cloud service, and no forge dashboard.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">dev.nwgg.GitGraph.desktop</launchable>
+  <content_rating type="oars-1.1"/>
+
+  <categories>
+    <category>Development</category>
+    <category>RevisionControl</category>
+  </categories>
+
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+
+  <recommends>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </recommends>
+
+  <releases>
+    <release version="0.2.1" date="2026-08-21">
+      <description>
+        <p>
+          Fetch, pull and push moved into the header with ahead/behind counts,
+          and a long commit message no longer hides the list of changed files.
+        </p>
+      </description>
+    </release>
+    <release version="0.2.0" date="2026-08-21">
+      <description>
+        <p>
+          Commit details and a diff viewer, and the git operations moved onto
+          the graph itself: right-click a commit, branch, tag or stash.
+        </p>
+      </description>
+    </release>
+    <release version="0.1.0" date="2026-08-21">
+      <description>
+        <p>Graph rendering, ref labels, uncommitted changes, and a light/dark switch.</p>
+      </description>
+    </release>
+  </releases>
+</component>

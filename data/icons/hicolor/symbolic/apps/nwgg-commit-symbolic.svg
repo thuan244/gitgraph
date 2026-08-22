@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Commit: a new dot appearing on a lane. Same vocabulary as the graph. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <g fill="#2e3436">
+    <rect x="7.05" y="0.9" width="1.9" height="3.7" rx="0.95"/>
+    <rect x="7.05" y="11.4" width="1.9" height="3.7" rx="0.95"/>
+    <circle cx="8" cy="8" r="3.4"/>
+  </g>
+</svg>

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fetch: the arrow lands on a line, not on a commit. Fetching updates the
+     remote-tracking refs without touching your branch, and the icon says so. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <g fill="#2e3436">
+    <rect x="6.95" y="1.5" width="2.1" height="5.4" rx="1.05"/>
+    <path d="M8 11.7 3.85 6.6a0.8 0.8 0 0 1 0.62-1.3h7.06a0.8 0.8 0 0 1 0.62 1.3z"/>
+    <rect x="2.6" y="12.7" width="10.8" height="1.9" rx="0.95"/>
+  </g>
+</svg>

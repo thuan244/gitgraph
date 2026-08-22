@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Pull: an arrow arriving at a commit, because a pull does land on your
+     branch. Paired with the fetch icon, which stops at a bare line. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <g fill="#2e3436">
+    <rect x="6.95" y="1.2" width="2.1" height="4.6" rx="1.05"/>
+    <path d="M8 10.5 3.85 5.35a0.8 0.8 0 0 1 0.62-1.3h7.06a0.8 0.8 0 0 1 0.62 1.3z"/>
+    <circle cx="8" cy="13" r="2.25"/>
+  </g>
+</svg>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Reload: filled geometry only. Drawn with a stroke, GTK's symbolic
+     recolouring forces a fill onto the arc and renders it as a solid blob. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <g fill="#2e3436">
+    <path d="M13.56 10.55A6.00 6.00 0 1 1 11.86 3.70L10.73 5.04A4.25 4.25 0 1 0 11.94 9.89Z"/>
+    <path d="M12.93 6.89L12.89 2.48L9.70 6.27Z"/>
+  </g>
+</svg>

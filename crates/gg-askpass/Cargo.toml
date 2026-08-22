@@ -1,0 +1,13 @@
+[package]
+name = "gg-askpass"
+description = "GIT_ASKPASS/SSH_ASKPASS helper that forwards prompts to the running window."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nw-git-graph-askpass"
+path = "src/main.rs"
+
+[dependencies]

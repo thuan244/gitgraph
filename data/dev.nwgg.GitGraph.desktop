@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Git Graph
+GenericName=Commit Graph Browser
+Comment=Browse a Git repository's commit graph
+Keywords=git;graph;commit;branch;merge;history;version control;vcs;
+Exec=nw-git-graph %f
+Icon=dev.nwgg.GitGraph
+Terminal=false
+Categories=Development;RevisionControl;
+StartupNotify=true
+# GTK sets the Wayland app_id from the GApplication id, which matches this
+# file's name, so the window associates with this entry automatically.
+StartupWMClass=dev.nwgg.GitGraph
+MimeType=inode/directory;
+SingleMainWindow=false

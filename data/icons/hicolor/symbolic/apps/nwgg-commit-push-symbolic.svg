@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Commit and push: the new dot, then an arrow carrying it up to the remote,
+     drawn as the same line the fetch icon lands on. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <g fill="#2e3436">
+    <rect x="2.6" y="0.9" width="10.8" height="1.7" rx="0.85"/>
+    <rect x="7.05" y="7.1" width="1.9" height="2.6" rx="0.95"/>
+    <path d="M8 3.5 11.7 8.05a0.78 0.78 0 0 1-0.6 1.27H4.9A0.78 0.78 0 0 1 4.3 8.05z"/>
+    <circle cx="8" cy="12.9" r="2.5"/>
+  </g>
+</svg>

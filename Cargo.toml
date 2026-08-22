@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["crates/gg-core", "crates/gg-app", "crates/gg-askpass"]
+
+[workspace.package]
+version = "0.6.4"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/thuanhoang/nw-git-graph"
+
+[workspace.dependencies]
+gg-core = { path = "crates/gg-core" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

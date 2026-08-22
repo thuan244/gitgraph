@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#465065"/>
+      <stop offset="1" stop-color="#1f242c"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="27" fill="url(#bg)"/>
+
+  <!-- A lane of commits with a branch rising out of it. An earlier attempt drew
+       the branch merging back, but the loop it enclosed filled in solid at 48px
+       and read as a play button. -->
+  <g fill="none" stroke-width="9" stroke-linecap="round">
+    <path d="M44 32 V96" stroke="#188140"/>
+    <path d="M44 70 C 44 54 86 60 86 44" stroke="#ffa348"/>
+  </g>
+
+  <g fill="#188140">
+    <circle cx="44" cy="32" r="11"/>
+    <circle cx="44" cy="70" r="11"/>
+    <circle cx="44" cy="96" r="11"/>
+  </g>
+  <circle cx="86" cy="38" r="11" fill="#ffa348"/>
+</svg>

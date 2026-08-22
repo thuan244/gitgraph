@@ -1,0 +1,10 @@
+[package]
+name = "gg-core"
+description = "Git plumbing and commit-graph layout for nw-git-graph. No GUI dependencies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Intentionally dependency-free: everything here is std + the `git` binary.
+[dependencies]
