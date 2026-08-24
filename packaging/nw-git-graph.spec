@@ -1,7 +1,7 @@
 %global appid dev.nwgg.GitGraph
 
 Name:           nw-git-graph
-Version:        0.6.4
+Version:        0.10.0
 Release:        1%{?dist}
 Summary:        Native commit-graph browser for Git
 
@@ -68,6 +68,69 @@ appstreamcli validate --no-net \
 %{_datadir}/metainfo/%{appid}.metainfo.xml
 
 %changelog
+* Sun Aug 23 2026 nw-git-graph <vibecode.nws@gmail.com> - 0.10.0-1
+- Reset the current branch onto another branch, from the branch itself rather
+  than only from a commit. Soft, mixed and hard, on local branches and on
+  remote ones, and each submenu is named with the branch that moves - on a
+  remote chip it sits beside a reset that moves a different branch, and only
+  the label tells them apart
+
+* Sun Aug 23 2026 nw-git-graph <vibecode.nws@gmail.com> - 0.9.1-1
+- Check for a Run and Run Workflow move up beside the tab switcher, giving the
+  log back a row of the window. They appear and disappear with the Actions tab
+
+* Sun Aug 23 2026 nw-git-graph <vibecode.nws@gmail.com> - 0.9.0-1
+- Run Workflow in the Actions tab: pick a workflow, check the ref, fill in the
+  inputs its own file declares, and GitHub runs it. A field asking for a commit
+  is filled in with the tip of the upstream branch, and the commit selected in
+  the graph is one click away, so redeploying an existing build or rolling back
+  to an older one is typing nothing. The run it creates is then followed to the
+  end like any other. A workflow with no workflow_dispatch trigger, or with
+  inputs written in a form this window cannot read, is refused rather than
+  dispatched with fields silently missing
+- Push joins Commit and Commit & Push as one group; Reload sits next to Fetch.
+  A split button in a linked group no longer leaves a ten-pixel hole beside its
+  neighbour
+
+* Sun Aug 23 2026 nw-git-graph <vibecode.nws@gmail.com> - 0.8.0-1
+- An Actions tab that follows one GitHub Actions run. Press Check for a Run and
+  it finds what is going on this branch, shows each job and step as it happens,
+  collects each job's log as that job finishes, and sends a desktop
+  notification when the run ends - urgent if it did not pass. Then it stops.
+  The tab appears only where gh is logged in
+- Pull is a split button: merge, rebase, or fast-forward only, one click each,
+  instead of three clicks into a dialog
+- After a fetch or reload brings something in above HEAD, the list lands on the
+  top instead of jumping to HEAD and leaving it above the edge. That counts the
+  uncommitted-changes row too, which is drawn above HEAD and used to hide the
+  same way. A refresh that changes nothing leaves the selection where it was,
+  following the commit rather than the row number
+
+* Sat Aug 22 2026 nw-git-graph <vibecode.nws@gmail.com> - 0.7.2-1
+- Fetch and Reload move to the left, beside the repository and branch pickers.
+  Neither writes anything, so they no longer sit among the actions that do.
+  Pull and Push stay on the right as a pair
+
+* Sat Aug 22 2026 nw-git-graph <vibecode.nws@gmail.com> - 0.7.1-1
+- Fix a leak that cost about 7 MB every time the graph refreshed. A gesture on
+  a row held its own list item, so the item, its cells and its widgets could
+  never be freed; a long session ended near a gigabyte resident. Refreshing is
+  now flat, and scripts/leak-check.sh keeps it that way
+
+* Sat Aug 22 2026 nw-git-graph <vibecode.nws@gmail.com> - 0.7.0-1
+- Fetch is a split button. Clicking it only brings refs in; pruning, which
+  deletes them, is now an explicit choice in the dropdown, alongside pruning
+  tags and fetching one named remote
+
+* Sat Aug 22 2026 nw-git-graph <vibecode.nws@gmail.com> - 0.6.6-1
+- Report the right version in GNOME Software. The AppStream release list was
+  written by hand and had been left at 0.2.1 since; it is now derived from
+  this changelog, and packaging refuses to run when the two disagree
+
+* Sat Aug 22 2026 nw-git-graph <vibecode.nws@gmail.com> - 0.6.5-1
+- Return the pages left over from loading a history to the operating system,
+  which is a few megabytes on a large repository
+
 * Sat Aug 22 2026 nw-git-graph <vibecode.nws@gmail.com> - 0.6.4-1
 - Failures that git states precisely but unhelpfully now come with a note
   saying what to do, above git's own message rather than instead of it

@@ -289,7 +289,7 @@ fn destructive_actions_ask_first_and_safe_ones_do_not() {
         GitAction::CreateBranch { name: "x".into(), at: at.to_hex(), checkout: false },
         GitAction::Reset { target: at.to_hex(), mode: ResetMode::Soft },
         GitAction::StashPush { message: None, include_untracked: false },
-        GitAction::Fetch { remote: None, prune: true },
+        GitAction::Fetch { remote: None, prune: true, prune_tags: false },
     ] {
         assert!(action.confirmation().is_none(), "{} must not nag", action.describe());
     }
@@ -575,6 +575,140 @@ fn staging_the_whole_tree_leaves_nothing_unstaged() {
     }
 }
 
+/// The fetch variants differ only in what they delete, so the flags matter.
+#[test]
+fn fetch_only_prunes_when_asked() {
+    let plain = GitAction::Fetch { remote: None, prune: false, prune_tags: false };
+    let args = plain.args();
+    assert_eq!(args, ["fetch", "--all"], "a bare fetch must not delete anything");
+
+    let pruned = GitAction::Fetch { remote: None, prune: true, prune_tags: false };
+    assert_eq!(pruned.args(), ["fetch", "--all", "--prune"]);
+
+    let tags = GitAction::Fetch { remote: None, prune: true, prune_tags: true };
+    assert_eq!(tags.args(), ["fetch", "--all", "--prune", "--prune-tags"]);
+
+    let one = GitAction::Fetch {
+        remote: Some("upstream".into()),
+        prune: true,
+        prune_tags: false,
+    };
+    assert_eq!(one.args(), ["fetch", "upstream", "--prune"]);
+    assert!(!one.args().contains(&"--all".to_string()), "naming a remote excludes the rest");
+
+    // Pruning tags can delete a tag that exists only here, so it asks; the
+    // others take nothing away that is not already gone upstream.
+    assert!(tags.confirmation().is_some(), "pruning tags can delete local-only tags");
+    assert!(plain.confirmation().is_none());
+    assert!(pruned.confirmation().is_none());
+}
+
+/// Pruning really does remove a branch the remote has deleted.
+#[test]
+fn prune_removes_a_remote_tracking_branch_that_is_gone() {
+    let s = Sandbox::new("prune");
+    let remote_dir = s.dir.with_extension("remote.git");
+    let _ = std::fs::remove_dir_all(&remote_dir);
+    Git::new(std::env::temp_dir())
+        .text(&["init", "-q", "--bare", "-b", "main", &remote_dir.to_string_lossy()])
+        .unwrap();
+    s.git(&["remote", "add", "origin", &remote_dir.to_string_lossy()]);
+    s.git(&["push", "-q", "origin", "main"]);
+    s.git(&["checkout", "-q", "-b", "doomed"]);
+    s.git(&["push", "-q", "origin", "doomed"]);
+    s.git(&["checkout", "-q", "main"]);
+    s.git(&["fetch", "-q", "origin"]);
+    assert!(s.git(&["branch", "-r"]).contains("origin/doomed"));
+
+    // Somebody deletes it upstream.
+    Git::new(&remote_dir).text(&["branch", "-D", "doomed"]).unwrap();
+
+    // A plain fetch leaves the stale ref alone.
+    s.run(GitAction::Fetch { remote: None, prune: false, prune_tags: false });
+    assert!(
+        s.git(&["branch", "-r"]).contains("origin/doomed"),
+        "a bare fetch must not delete anything"
+    );
+
+    s.run(GitAction::Fetch { remote: None, prune: true, prune_tags: false });
+    assert!(
+        !s.git(&["branch", "-r"]).contains("origin/doomed"),
+        "pruning clears the ref that is gone upstream"
+    );
+    assert!(s.git(&["branch", "-r"]).contains("origin/main"), "and leaves the rest");
+
+    let _ = std::fs::remove_dir_all(&remote_dir);
+}
+
 // Keeps the unused-import lint quiet if the helper set changes.
 #[allow(dead_code)]
 fn _unused(_: Command) {}
+
+#[test]
+fn resets_the_current_branch_onto_another_branch() {
+    // The gesture this covers: standing on one branch, right-clicking another,
+    // and moving where you stand onto it. The target is a branch *name*, not a
+    // hash, which is the part worth proving against real git.
+    let s = Sandbox::new("reset-onto-branch");
+    let start = s.head();
+
+    s.git(&["checkout", "-q", "-b", "feature"]);
+    s.write("a.txt", "from feature\n");
+    s.write("only-on-feature.txt", "x\n");
+    let feature = s.commit_all("feature work");
+
+    s.git(&["checkout", "-q", "main"]);
+    s.write("b.txt", "from main\n");
+    s.commit_all("main work");
+    assert_ne!(s.head(), feature, "the branches have diverged");
+
+    // Soft: HEAD moves, the working tree does not, and what main had becomes a
+    // staged change rather than being thrown away.
+    s.run(GitAction::Reset { target: "feature".into(), mode: ResetMode::Soft });
+    assert_eq!(s.head(), feature, "main now points at feature");
+    assert_eq!(
+        std::fs::read_to_string(s.dir.join("b.txt")).unwrap(),
+        "from main\n",
+        "a soft reset leaves the working tree alone"
+    );
+    assert!(
+        s.git(&["diff", "--cached", "--name-only"]).contains("b.txt"),
+        "the difference is staged, not lost"
+    );
+
+    // Hard onto the branch we started from: the file feature added must go.
+    s.run(GitAction::Reset { target: start.to_hex(), mode: ResetMode::Hard });
+    assert_eq!(s.head(), start);
+    assert!(!s.dir.join("only-on-feature.txt").exists(), "a hard reset cleans up");
+    assert_eq!(s.branches(), vec!["feature".to_string(), "main".to_string()]);
+}
+
+#[test]
+fn a_reset_onto_a_remote_branch_names_that_remote_branch() {
+    // Resetting onto `origin/main` is the everyday case, and the argv has to
+    // carry the remote-tracking name through untouched.
+    let action = GitAction::Reset { target: "origin/main".into(), mode: ResetMode::Hard };
+    assert_eq!(action.args(), vec!["reset", "--hard", "origin/main"]);
+
+    let soft = GitAction::Reset { target: "release/2.1".into(), mode: ResetMode::Soft };
+    assert_eq!(soft.args(), vec!["reset", "--soft", "release/2.1"]);
+
+    let mixed = GitAction::Reset { target: "main".into(), mode: ResetMode::Mixed };
+    assert_eq!(mixed.args(), vec!["reset", "--mixed", "main"]);
+}
+
+#[test]
+fn only_a_hard_reset_asks_before_it_runs() {
+    // Soft and mixed keep your work; hard is the one that can lose it.
+    assert!(
+        GitAction::Reset { target: "main".into(), mode: ResetMode::Soft }.confirmation().is_none()
+    );
+    assert!(
+        GitAction::Reset { target: "main".into(), mode: ResetMode::Mixed }.confirmation().is_none()
+    );
+    let hard = GitAction::Reset { target: "origin/main".into(), mode: ResetMode::Hard }
+        .confirmation()
+        .expect("a hard reset warns first");
+    assert!(hard.destructive);
+    assert!(hard.body.contains("origin/main"), "the warning names the target: {}", hard.body);
+}

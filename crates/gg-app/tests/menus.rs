@@ -88,6 +88,31 @@ fn collect(model: &gio::MenuModel, out: &mut Vec<(String, String, String)>) {
     }
 }
 
+/// The labels of the submenus, which [`flatten`] drops: a submenu carries a
+/// label but no action, and on a remote branch that label is the only thing
+/// telling two neighbouring resets apart.
+fn submenu_labels(menu: &gio::Menu) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_submenus(menu.upcast_ref::<gio::MenuModel>(), &mut out);
+    out
+}
+
+fn collect_submenus(model: &gio::MenuModel, out: &mut Vec<String>) {
+    for i in 0..model.n_items() {
+        if let Some(section) = model.item_link(i, gio::MENU_LINK_SECTION) {
+            collect_submenus(&section, out);
+        }
+        if let Some(submenu) = model.item_link(i, gio::MENU_LINK_SUBMENU) {
+            if let Some(label) =
+                model.item_attribute_value(i, "label", None).and_then(|v| v.str().map(str::to_string))
+            {
+                out.push(label);
+            }
+            collect_submenus(&submenu, out);
+        }
+    }
+}
+
 fn verbs(menu: &gio::Menu) -> Vec<String> {
     flatten(menu).into_iter().map(|(_, verb, _)| verb).collect()
 }
@@ -362,9 +387,20 @@ fn a_remote_branch_whose_local_exists_never_offers_a_doomed_checkout() {
         !verbs.contains(&"remote-checkout"),
         "`git checkout -b main` would fail; menu offered it anyway: {verbs:?}"
     );
+    // Putting main back onto origin/main must be offered. main is the branch we
+    // are on, so that is a reset of the current branch, and it comes with the
+    // three modes rather than only the destructive one.
+    for mode in ["branch-reset-soft", "branch-reset-mixed", "branch-reset-hard"] {
+        assert!(
+            items.iter().any(|(_, v, t)| v == mode && t == "origin/main"),
+            "should offer {mode} onto origin/main: {items:?}"
+        );
+    }
+    // And not twice: the entry that moves a branch we are *not* standing on has
+    // no meaning here, and two resets side by side would only be confusing.
     assert!(
-        items.iter().any(|(_, v, t)| v == "remote-reset-local" && t == "origin/main"),
-        "should offer to put local main back onto origin/main: {items:?}"
+        !verbs.contains(&"remote-reset-local"),
+        "main is the current branch, so this is the same action twice: {verbs:?}"
     );
     // main is the branch we are on, so checking it out again is not offered.
     assert!(!verbs.contains(&"branch-checkout"));
@@ -381,6 +417,25 @@ fn a_remote_branch_whose_local_exists_never_offers_a_doomed_checkout() {
     assert!(
         items.iter().any(|(_, v, t)| v == "branch-checkout" && t == "main"),
         "should offer the existing local branch: {items:?}"
+    );
+    // Now main is not where we stand, so both resets make sense and must be
+    // told apart: one moves main, the other moves the branch we are on.
+    assert!(
+        items.iter().any(|(_, v, t)| v == "remote-reset-local" && t == "origin/main"),
+        "should offer to move main itself onto origin/main: {items:?}"
+    );
+    assert!(
+        items.iter().any(|(_, v, t)| v == "branch-reset-hard" && t == "origin/main"),
+        "should also offer to move elsewhere onto origin/main: {items:?}"
+    );
+    assert!(
+        items.iter().any(|(l, v, _)| v == "remote-reset-local" && l == "Reset main To This"),
+        "the flat entry says main moves: {items:?}"
+    );
+    let labels = submenu_labels(&menus::for_ref(&history, remote));
+    assert!(
+        labels.iter().any(|l| l == "Reset elsewhere To This"),
+        "and the submenu says elsewhere moves: {labels:?}"
     );
 
     let _ = std::fs::remove_dir_all(&remote_dir);
@@ -408,4 +463,50 @@ fn every_ref_can_start_a_new_branch() {
     }
 
     let _ = std::fs::remove_dir_all(&remote_dir);
+}
+
+/// Moving where you stand onto another branch: the thing Git Extensions calls
+/// "reset current branch to here", offered from the branch itself rather than
+/// only from a commit.
+#[test]
+fn a_local_branch_offers_to_reset_the_current_branch_onto_it() {
+    let s = Sandbox::new("resetontobranch");
+    s.git(&["branch", "spare"]);
+    s.git(&["checkout", "-q", "-b", "work"]);
+    let history = s.history();
+
+    let spare = history
+        .refs
+        .iter()
+        .find(|r| r.kind == RefKind::LocalBranch && r.short_name == "spare")
+        .expect("spare");
+    let items = flatten(&menus::for_ref(&history, spare));
+
+    for mode in ["branch-reset-soft", "branch-reset-mixed", "branch-reset-hard"] {
+        assert!(
+            items.iter().any(|(_, v, t)| v == mode && t == "spare"),
+            "should offer {mode} onto spare: {items:?}"
+        );
+    }
+    // The label names the branch that moves, not the one clicked: on a remote
+    // chip there is a second reset beside this one that moves a different
+    // branch, and "Reset To This" alone would not say which.
+    let labels = submenu_labels(&menus::for_ref(&history, spare));
+    assert!(
+        labels.iter().any(|l| l == "Reset work To This"),
+        "the submenu has to name the branch that moves: {labels:?}"
+    );
+
+    // On the branch you are already standing on there is nothing to move.
+    let work = history
+        .refs
+        .iter()
+        .find(|r| r.kind == RefKind::LocalBranch && r.short_name == "work")
+        .expect("work");
+    let verbs: Vec<String> =
+        flatten(&menus::for_ref(&history, work)).into_iter().map(|(_, v, _)| v).collect();
+    assert!(
+        !verbs.iter().any(|v| v.starts_with("branch-reset")),
+        "resetting a branch onto itself does nothing: {verbs:?}"
+    );
 }

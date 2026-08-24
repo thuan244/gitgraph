@@ -41,6 +41,8 @@ mod imp {
             if position as usize >= history.row_count() {
                 return None;
             }
+            #[cfg(feature = "memprobe")]
+            crate::memprobe::ITEMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Some(RowObject::new(history, position).upcast())
         }
     }

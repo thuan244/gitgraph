@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "gg-app"
-version = "0.6.4"
+version = "0.10.0"
 dependencies = [
  "async-channel",
  "gg-core",
@@ -242,11 +242,11 @@ dependencies = [
 
 [[package]]
 name = "gg-askpass"
-version = "0.6.4"
+version = "0.10.0"
 
 [[package]]
 name = "gg-core"
-version = "0.6.4"
+version = "0.10.0"
 
 [[package]]
 name = "gio"

@@ -20,6 +20,20 @@ fn item(label: &str, verb: &str, target: &str) -> gio::MenuItem {
     item
 }
 
+/// The three ways to reset the current branch onto something, offered wherever
+/// that something can be named: a commit, a local branch, a remote branch.
+fn reset_options(prefix: &str, target: &str) -> gio::Menu {
+    let menu = gio::Menu::new();
+    menu.append_item(&item("Keep Changes Staged (soft)", &format!("{prefix}-reset-soft"), target));
+    menu.append_item(&item(
+        "Keep Changes Unstaged (mixed)",
+        &format!("{prefix}-reset-mixed"),
+        target,
+    ));
+    menu.append_item(&item("Discard Changes (hard)", &format!("{prefix}-reset-hard"), target));
+    menu
+}
+
 /// The three ways to merge, offered wherever a merge makes sense.
 fn merge_options(prefix: &str, target: &str) -> gio::Menu {
     let menu = gio::Menu::new();
@@ -66,11 +80,7 @@ fn for_commit(history: &History, row: usize, marked: Option<&str>) -> gio::Menu 
 
     if on_branch {
         let rewrite = gio::Menu::new();
-        let reset = gio::Menu::new();
-        reset.append_item(&item("Keep Changes Staged (soft)", "commit-reset-soft", &oid));
-        reset.append_item(&item("Keep Changes Unstaged (mixed)", "commit-reset-mixed", &oid));
-        reset.append_item(&item("Discard Changes (hard)", "commit-reset-hard", &oid));
-        rewrite.append_submenu(Some("Reset Current Branch To Here"), &reset);
+        rewrite.append_submenu(Some("Reset Current Branch To Here"), &reset_options("commit", &oid));
         rewrite.append_item(&item("Drop This Commit", "commit-drop", &oid));
         rewrite.append_item(&item("Rewrite From Here\u{2026}", "rebase-here", &oid));
         menu.append_section(None, &rewrite);
@@ -163,6 +173,16 @@ pub fn for_ref(history: &History, git_ref: &GitRef) -> gio::Menu {
                         &merge_options("branch", &name),
                     );
                     main.append_item(&item("Rebase Current Branch Onto This", "branch-rebase", &name));
+                    // Moving where you stand onto another branch. Named with
+                    // the branch that moves, because on a remote chip there is
+                    // a second reset right beside this one that moves a
+                    // different branch.
+                    if let Some(current) = &current {
+                        main.append_submenu(
+                            Some(&format!("Reset {current} To This")),
+                            &reset_options("branch", &name),
+                        );
+                    }
                 }
             }
             main.append_item(&item("Rename\u{2026}", "branch-rename", &name));
@@ -209,18 +229,26 @@ pub fn for_ref(history: &History, git_ref: &GitRef) -> gio::Menu {
                         &local_name,
                     ));
                 }
-                main.append_item(&item(
-                    &format!("Reset {local_name} To This"),
-                    "remote-reset-local",
-                    &name,
-                ));
+                if !local_is_current {
+                    main.append_item(&item(
+                        &format!("Reset {local_name} To This"),
+                        "remote-reset-local",
+                        &name,
+                    ));
+                }
             } else {
                 main.append_item(&item("Checkout As Local Branch", "remote-checkout", &name));
             }
-            if on_branch && !local_is_current {
+            if let Some(current) = &current {
+                if !local_is_current {
+                    main.append_submenu(
+                        Some("Merge Into Current Branch"),
+                        &merge_options("branch", &name),
+                    );
+                }
                 main.append_submenu(
-                    Some("Merge Into Current Branch"),
-                    &merge_options("branch", &name),
+                    Some(&format!("Reset {current} To This")),
+                    &reset_options("branch", &name),
                 );
             }
             menu.append_section(None, &main);

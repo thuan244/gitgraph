@@ -97,7 +97,14 @@ pub enum GitAction {
     ResetUncommitted { mode: ResetMode },
     CleanUntracked { directories: bool },
 
-    Fetch { remote: Option<String>, prune: bool },
+    Fetch {
+        /// `None` fetches from every remote.
+        remote: Option<String>,
+        /// Delete remote-tracking branches whose upstream is gone.
+        prune: bool,
+        /// Delete local tags that are gone from the remote as well.
+        prune_tags: bool,
+    },
     Pull { remote: String, branch: String, rebase: bool, ff_only: bool },
     Push {
         remote: String,
@@ -294,7 +301,7 @@ impl GitAction {
                 vec![s("clean"), s(if *directories { "-fd" } else { "-f" })]
             }
 
-            GitAction::Fetch { remote, prune } => {
+            GitAction::Fetch { remote, prune, prune_tags } => {
                 let mut a = vec![s("fetch")];
                 match remote {
                     Some(r) => a.push(r.clone()),
@@ -302,6 +309,11 @@ impl GitAction {
                 }
                 if *prune {
                     a.push(s("--prune"));
+                }
+                if *prune_tags {
+                    // Implies --prune, but stating both keeps the command
+                    // readable in the error dialog.
+                    a.push(s("--prune-tags"));
                 }
                 a
             }
@@ -471,7 +483,17 @@ impl GitAction {
 
             GitAction::ResetUncommitted { .. } => "Resetting uncommitted changes".into(),
             GitAction::CleanUntracked { .. } => "Removing untracked files".into(),
-            GitAction::Fetch { .. } => "Fetching".into(),
+            GitAction::Fetch { remote: Some(remote), prune: false, .. } => {
+                format!("Fetching from {remote}")
+            }
+            GitAction::Fetch { remote: Some(remote), .. } => {
+                format!("Fetching from {remote} and pruning")
+            }
+            GitAction::Fetch { prune: false, .. } => "Fetching from all remotes".into(),
+            GitAction::Fetch { prune_tags: true, .. } => {
+                "Fetching and pruning branches and tags".into()
+            }
+            GitAction::Fetch { .. } => "Fetching and pruning".into(),
             GitAction::Pull { .. } => "Pulling".into(),
             GitAction::Push { .. } => "Pushing".into(),
             GitAction::WorktreeAdd { path, .. } => format!("Creating a working tree at {path}"),
@@ -579,6 +601,14 @@ impl GitAction {
                     .into(),
                 confirm_label: "Amend".into(),
                 destructive: false,
+            }),
+            GitAction::Fetch { prune_tags: true, .. } => Some(Confirmation {
+                title: "Fetch and prune tags?".into(),
+                body: "Remote-tracking branches and tags that no longer exist on the remote \
+                       will be deleted locally. A tag that only ever existed here goes too."
+                    .into(),
+                confirm_label: "Fetch and Prune".into(),
+                destructive: true,
             }),
             GitAction::StashDrop { selector } => Some(Confirmation {
                 title: format!("Drop {selector}?"),

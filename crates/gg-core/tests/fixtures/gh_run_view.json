@@ -1,0 +1,7 @@
+{"databaseId":42,"status":"in_progress","conclusion":null,"workflowName":"Deploy","displayTitle":"fix(deploy): env_get","number":77,
+ "url":"https://github.com/o/r/actions/runs/42",
+ "jobs":[{"databaseId":101,"status":"completed","conclusion":"success","name":"build","startedAt":"2026-08-22T10:00:00Z","completedAt":"2026-08-22T10:01:18Z",
+          "steps":[{"number":1,"status":"completed","conclusion":"success","name":"Set up job"},
+                   {"number":2,"status":"completed","conclusion":"success","name":"docker build"}]},
+         {"databaseId":103,"status":"in_progress","conclusion":null,"name":"deploy prod","startedAt":"2026-08-22T10:03:05Z","completedAt":null,
+          "steps":[{"number":1,"status":"in_progress","conclusion":null,"name":"kubectl apply"}]}]}

@@ -1,0 +1,188 @@
+# =============================================================================
+# Build & Deploy PROD
+# =============================================================================
+# Job `build` chạy tự động mỗi khi main đổi — chỉ tạo image, không đụng prod.
+# Job `deploy` CHỈ chạy khi bấm tay: Actions → Build & Deploy PROD → Run workflow.
+#
+# Lẽ ra cổng kiểm soát nên là Required reviewers của Environment, nhưng repo
+# private trên gói GitHub Free không có Deployment protection rules. Bấm tay cho
+# hiệu quả tương đương. Cổng thứ hai đặt ở branch protection của `main`: không
+# gì tới được prod mà chưa qua review, vì main chính là prod.
+#
+# Deploy lại bản cũ: Run workflow → điền `image_tag` = sha cũ. Khi đó job build
+# bị bỏ qua hoàn toàn, chỉ kéo image có sẵn trên registry về.
+#
+# ── CẦN CHUẨN BỊ MỘT LẦN ────────────────────────────────────────────────────
+# 1. Artifact Registry (CÙNG region với VM để không mất phí egress liên vùng):
+#      gcloud artifacts repositories create newway-erp \
+#        --repository-format=docker --location=<REGION>
+#
+# 2. Workload Identity Federation — KHÔNG nhét file SA key JSON vào Secrets:
+#      gcloud iam workload-identity-pools create github --location=global
+#      gcloud iam workload-identity-pools providers create-oidc github \
+#        --workload-identity-pool=github --location=global \
+#        --issuer-uri=https://token.actions.githubusercontent.com \
+#        --attribute-mapping=google.subject=assertion.sub,attribute.repository=assertion.repository \
+#        --attribute-condition="assertion.repository=='newwayrealty-hcm/newway-erp'"
+#    SA cần roles/artifactregistry.writer, và được phép impersonate từ pool trên.
+#
+# 3. VM cần quyền ĐỌC registry (SA sẵn có ở secrets/service-account.json thường
+#    đã đủ — kiểm tra roles/artifactregistry.reader), rồi chạy một lần trên VM:
+#      gcloud auth configure-docker <REGION>-docker.pkg.dev
+#
+# 4. Repository variables:  GCP_PROJECT_ID · GCP_REGION · AR_REPOSITORY · VITE_SKIN
+#    Repository secrets:    GCP_WIF_PROVIDER · GCP_SA_EMAIL
+#                           PROD_HOST · PROD_USER · PROD_SSH_KEY  (đã có sẵn)
+#                           VITE_FIREBASE_* (7 cái) · VITE_MEASUREMENT_ID
+#
+# 5. Bật branch protection cho `main` (require PR + review) — đây là cổng kiểm
+#    soát chính khi chưa có Required reviewers.
+#
+# 6. Đặt cleanup policy cho repo Artifact Registry (giữ ~10 tag gần nhất). Image
+#    backend ~2.4 GB, mỗi commit một tag — không dọn thì hoá đơn phình theo thời gian.
+# =============================================================================
+name: Build & Deploy PROD
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Tag có sẵn để deploy lại (bỏ trống = build từ commit hiện tại)"
+        required: false
+
+# Hai lần deploy chồng nhau là hỏng thật: cùng ghi .env, cùng gọi docker compose
+# trên một thư mục. Xếp hàng, KHÔNG huỷ cái đang chạy giữa chừng.
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & push images
+    runs-on: ubuntu-latest
+    # Truyền image_tag = deploy lại một bản ĐÃ có trên registry -> không build gì.
+    # Thiếu điều kiện này thì rollback sẽ build code hiện tại rồi đè lên đúng cái
+    # tag cũ đang định quay về, tức là phá mất mốc rollback.
+    if: inputs.image_tag == ''
+    permissions:
+      contents: read
+      id-token: write # bắt buộc cho Workload Identity Federation
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SA_EMAIL }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Đăng nhập Artifact Registry
+        run: gcloud auth configure-docker ${{ vars.GCP_REGION }}-docker.pkg.dev --quiet
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Backend: một image dùng chung cho backend + 4 worker (crm, celery,
+      # media, tele-bucket) — compose trỏ cả 5 vào cùng ${BACKEND_IMAGE}.
+      - name: Build & push backend
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend/Dockerfile
+          build-args: BUILD_FACE_MODELS=false
+          push: true
+          tags: |
+            ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.AR_REPOSITORY }}/backend:${{ github.sha }}
+            ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.AR_REPOSITORY }}/backend:prod
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      # Zalo bot: image riêng, nhỏ (~150MB). Trước đây prod chạy thẳng
+      # node:22-alpine rồi `npm i -g pnpm && pnpm install && pnpm dev` mỗi lần
+      # khởi động — phụ thuộc registry npm và không ghim phiên bản pnpm.
+      - name: Build & push zalo-bot
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/zalo-bot/Dockerfile
+          push: true
+          tags: |
+            ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.AR_REPOSITORY }}/zalo-bot:${{ github.sha }}
+            ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.AR_REPOSITORY }}/zalo-bot:prod
+          cache-from: type=gha,scope=zalo-bot
+          cache-to: type=gha,mode=max,scope=zalo-bot
+
+      # Frontend: Vite nướng biến vào bundle LÚC BUILD. Thiếu một arg thì build
+      # vẫn thành công, chỉ hỏng trong trình duyệt (Firebase, push) — không
+      # healthcheck nào bắt được. Danh sách dưới đây phải khớp ARG trong
+      # apps/web/Dockerfile.prod.
+      - name: Build & push frontend
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/web/Dockerfile.prod
+          push: true
+          build-args: |
+            VITE_API_URL=/api/v1
+            VITE_SKIN=${{ vars.VITE_SKIN }}
+            VITE_FIREBASE_API_KEY=${{ secrets.VITE_FIREBASE_API_KEY }}
+            VITE_FIREBASE_AUTH_DOMAIN=${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+            VITE_FIREBASE_PROJECT_ID=${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+            VITE_FIREBASE_STORAGE_BUCKET=${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+            VITE_FIREBASE_MESSAGING_SENDER_ID=${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+            VITE_FIREBASE_APP_ID=${{ secrets.VITE_FIREBASE_APP_ID }}
+            VITE_FIREBASE_VAPID_KEY=${{ secrets.VITE_FIREBASE_VAPID_KEY }}
+            VITE_MEASUREMENT_ID=${{ secrets.VITE_MEASUREMENT_ID }}
+          tags: |
+            ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.AR_REPOSITORY }}/frontend:${{ github.sha }}
+            ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.AR_REPOSITORY }}/frontend:prod
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+  deploy:
+    name: Deploy lên VM prod
+    needs: build
+    runs-on: ubuntu-latest
+    # Cổng kiểm soát: deploy CHỈ chạy khi bấm tay "Run workflow", không tự chạy
+    # theo push. Lẽ ra dùng Required reviewers của environment, nhưng repo private
+    # trên gói GitHub Free không có Deployment protection rules — chỉ Pro/Team/
+    # Enterprise mới có. Điều kiện dưới đây cho kết quả kiểm soát tương đương:
+    # build vẫn tự động mỗi khi main đổi, còn đưa lên prod vẫn cần một hành động
+    # có chủ ý của con người.
+    #
+    # Nâng gói lúc nào thì xoá đúng dòng `if:` này là quay lại thiết kế ban đầu —
+    # `environment: production` cố ý giữ nguyên để cổng duyệt tự có hiệu lực.
+    # Danh sách người được deploy. SỬA Ở ĐÂY khi thêm/bớt người.
+    #
+    # Đây là gờ giảm tốc, KHÔNG phải hàng rào: repo private trên gói Free không
+    # bật được branch protection, nên ai có quyền `write` vẫn push thẳng lên main
+    # để sửa chính dòng này. Nó ngăn bấm nhầm và để lại dấu vết trong lịch sử,
+    # chứ không ngăn được người cố ý. Hàng rào thật cần GitHub Team.
+    if: >-
+      always() &&
+      github.event_name == 'workflow_dispatch' &&
+      contains(fromJSON('["newwayrealty","Viettran137","duongldn-bao-dom"]'), github.actor) &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
+    environment: production
+    steps:
+      - name: SSH deploy
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.PROD_HOST }}
+          username: ${{ secrets.PROD_USER }}
+          key: ${{ secrets.PROD_SSH_KEY }}
+          # Lấy code mới TRƯỚC rồi mới chạy script, để bản script chạy là bản mới nhất.
+          script: |
+            set -euo pipefail
+            cd /home/newway-erp
+            # Đưa cây làm việc về ĐÚNG commit đang deploy chứ không phải
+            # origin/main. Khi quay lui bằng image_tag cũ, compose file,
+            # prestart.sh và deploy-prod.sh phải cùng đời với image — nếu không
+            # sẽ chạy image cũ bằng cấu hình mới.
+            git fetch origin main
+            git reset --hard "${{ inputs.image_tag || github.sha }}"
+            export AR_HOST="${{ vars.GCP_REGION }}-docker.pkg.dev"
+            export AR_PATH="${{ vars.GCP_PROJECT_ID }}/${{ vars.AR_REPOSITORY }}"
+            bash scripts/deploy-prod.sh "${{ inputs.image_tag || github.sha }}"

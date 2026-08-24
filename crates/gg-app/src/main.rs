@@ -7,6 +7,10 @@ use gtk::{gdk, gio, glib};
 const APP_ID: &str = "dev.nwgg.GitGraph";
 const STYLE: &str = include_str!("style.css");
 
+#[cfg(feature = "memprobe")]
+#[global_allocator]
+static ALLOC: gg_app::memprobe::Counting = gg_app::memprobe::Counting;
+
 fn main() -> glib::ExitCode {
     choose_renderer();
     let requested = std::env::args().nth(1);
@@ -63,6 +67,18 @@ fn main() -> glib::ExitCode {
         }
         if let Ok(shot) = std::env::var("NWGG_SCREENSHOT") {
             window.capture_to(shot.into());
+        }
+        #[cfg(feature = "memprobe")]
+        if let Ok(what) = std::env::var("NWGG_CI_DEMO") {
+            let window = window.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(1200), move || {
+                window.ci_demo(&what);
+            });
+        }
+        #[cfg(feature = "memprobe")]
+        if let Ok(n) = std::env::var("NWGG_SOAK") {
+            let (mode, count) = n.split_once(':').unwrap_or(("rows", &n));
+            window.soak(mode.to_string(), count.parse().unwrap_or(200));
         }
     });
 

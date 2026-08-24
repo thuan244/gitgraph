@@ -45,25 +45,191 @@
   </recommends>
 
   <releases>
+    <release version="0.10.0" date="2026-08-23">
+      <description>
+        <ul>
+          <li>Reset the current branch onto another branch, from the branch itself rather than only from a commit. Soft, mixed and hard, on local branches and on remote ones, and each submenu is named with the branch that moves - on a remote chip it sits beside a reset that moves a different branch, and only the label tells them apart</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.9.1" date="2026-08-23">
+      <description>
+        <ul>
+          <li>Check for a Run and Run Workflow move up beside the tab switcher, giving the log back a row of the window. They appear and disappear with the Actions tab</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.9.0" date="2026-08-23">
+      <description>
+        <ul>
+          <li>Run Workflow in the Actions tab: pick a workflow, check the ref, fill in the inputs its own file declares, and GitHub runs it. A field asking for a commit is filled in with the tip of the upstream branch, and the commit selected in the graph is one click away, so redeploying an existing build or rolling back to an older one is typing nothing. The run it creates is then followed to the end like any other. A workflow with no workflow_dispatch trigger, or with inputs written in a form this window cannot read, is refused rather than dispatched with fields silently missing</li>
+          <li>Push joins Commit and Commit &amp; Push as one group; Reload sits next to Fetch. A split button in a linked group no longer leaves a ten-pixel hole beside its neighbour</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.8.0" date="2026-08-23">
+      <description>
+        <ul>
+          <li>An Actions tab that follows one GitHub Actions run. Press Check for a Run and it finds what is going on this branch, shows each job and step as it happens, collects each job's log as that job finishes, and sends a desktop notification when the run ends - urgent if it did not pass. Then it stops. The tab appears only where gh is logged in</li>
+          <li>Pull is a split button: merge, rebase, or fast-forward only, one click each, instead of three clicks into a dialog</li>
+          <li>After a fetch or reload brings something in above HEAD, the list lands on the top instead of jumping to HEAD and leaving it above the edge. That counts the uncommitted-changes row too, which is drawn above HEAD and used to hide the same way. A refresh that changes nothing leaves the selection where it was, following the commit rather than the row number</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.7.2" date="2026-08-22">
+      <description>
+        <ul>
+          <li>Fetch and Reload move to the left, beside the repository and branch pickers. Neither writes anything, so they no longer sit among the actions that do. Pull and Push stay on the right as a pair</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.7.1" date="2026-08-22">
+      <description>
+        <ul>
+          <li>Fix a leak that cost about 7 MB every time the graph refreshed. A gesture on a row held its own list item, so the item, its cells and its widgets could never be freed; a long session ended near a gigabyte resident. Refreshing is now flat, and scripts/leak-check.sh keeps it that way</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.7.0" date="2026-08-22">
+      <description>
+        <ul>
+          <li>Fetch is a split button. Clicking it only brings refs in; pruning, which deletes them, is now an explicit choice in the dropdown, alongside pruning tags and fetching one named remote</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.6.6" date="2026-08-22">
+      <description>
+        <ul>
+          <li>Report the right version in GNOME Software. The AppStream release list was written by hand and had been left at 0.2.1 since; it is now derived from this changelog, and packaging refuses to run when the two disagree</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.6.5" date="2026-08-22">
+      <description>
+        <ul>
+          <li>Return the pages left over from loading a history to the operating system, which is a few megabytes on a large repository</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.6.4" date="2026-08-22">
+      <description>
+        <ul>
+          <li>Failures that git states precisely but unhelpfully now come with a note saying what to do, above git's own message rather than instead of it</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.6.3" date="2026-08-22">
+      <description>
+        <ul>
+          <li>Landing on HEAD when a repository opens no longer races the list: selecting before the rows were bound sometimes left the highlight on a nearby commit</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.6.2" date="2026-08-22">
+      <description>
+        <ul>
+          <li>Open a repository that has no commits yet instead of refusing it. HEAD is not a revision until something has been committed, and naming it made git reject the whole query</li>
+          <li>The branch switcher shows a branch that has no commits yet</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.6.1" date="2026-08-22">
+      <description>
+        <ul>
+          <li>The repository switcher lists what was opened before, naming each by its folder and adding the parent only where two would otherwise read the same</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.6.0" date="2026-08-22">
+      <description>
+        <ul>
+          <li>Opening a repository lands on the commit HEAD points at, not on whichever commit happens to be newest across every branch</li>
+          <li>Work HEAD cannot reach is drawn faintly, marked per lane so a branch that merely crosses HEAD's history is not mistaken for part of it</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.5.1" date="2026-08-22">
+      <description>
+        <ul>
+          <li>The branch switcher marks the branch that is checked out, and refuses to treat the detached-HEAD placeholder as somewhere to go</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.5.0" date="2026-08-22">
+      <description>
+        <ul>
+          <li>Clone and create repositories from the window</li>
+          <li>A branch switcher in the header, showing the checked-out branch</li>
+          <li>The five everyday actions moved together beside Reload</li>
+          <li>Tools and Repository menus, which the previous release left unreachable</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.4.0" date="2026-08-22">
+      <description>
+        <ul>
+          <li>Stage and unstage by hunk or by individual line</li>
+          <li>Blame and per-file history; comparison between any two commits</li>
+          <li>Reflog, submodules and additional working trees</li>
+          <li>Interactive rebase planner: reorder, squash, fixup, reword, drop</li>
+          <li>Bisect, patch export and import, archive export, repacking</li>
+          <li>Push and pull dialogs with remote, refspec and mode</li>
+          <li>A password helper, so an HTTPS remote with no credential helper can be answered from the window instead of failing</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.3.0" date="2026-08-21">
+      <description>
+        <ul>
+          <li>Staging: per file from the list or its menu, or the whole tree at once, with staged and pending changes told apart at a glance</li>
+          <li>Commit and Commit &amp; Push, with a multi-line message and an amend option</li>
+          <li>Discard changes to a single file</li>
+          <li>Header buttons carry a caption under the icon</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.2.3" date="2026-08-21">
+      <description>
+        <ul>
+          <li>A remote branch whose local counterpart already exists no longer offers a checkout that git is certain to refuse; it offers that local branch, or resetting it onto the remote one</li>
+          <li>Any branch or tag can start a new branch, not just a commit</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.2.2" date="2026-08-21">
+      <description>
+        <ul>
+          <li>Default to the cairo GSK renderer: about 50 MB less resident memory and a faster frame than the Vulkan path on an interface of text and thin lines. Set renderer=default in the settings file to get GTK's choice back.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.1" date="2026-08-21">
       <description>
-        <p>
-          Fetch, pull and push moved into the header with ahead/behind counts,
-          and a long commit message no longer hides the list of changed files.
-        </p>
+        <ul>
+          <li>Fetch, pull and push are buttons in the header rather than menu entries, and show how far the current branch is ahead of and behind its upstream</li>
+          <li>Purpose-drawn icons for those three and for reload</li>
+          <li>The commit message scrolls on its own so a long one cannot push the list of changed files out of the window</li>
+        </ul>
       </description>
     </release>
     <release version="0.2.0" date="2026-08-21">
       <description>
-        <p>
-          Commit details and a diff viewer, and the git operations moved onto
-          the graph itself: right-click a commit, branch, tag or stash.
-        </p>
+        <ul>
+          <li>Commit details pane with the list of changed files</li>
+          <li>Diff viewer, unified and side by side, with line numbers from both sides</li>
+          <li>Right-click operations on commits, branches, tags, stashes and the uncommitted-changes row</li>
+          <li>Confirmation prompts before anything that can lose work</li>
+          <li>Second launch opens a second window instead of raising the first</li>
+        </ul>
       </description>
     </release>
     <release version="0.1.0" date="2026-08-21">
       <description>
-        <p>Graph rendering, ref labels, uncommitted changes, and a light/dark switch.</p>
+        <ul>
+          <li>Graph rendering with branch, tag and stash labels</li>
+          <li>Uncommitted-changes row</li>
+          <li>Light and dark themes</li>
+        </ul>
       </description>
     </release>
   </releases>

@@ -92,8 +92,13 @@ many processes have it mapped:
 
 | | RSS | PSS | private |
 |---|---|---|---|
-| a small repository | 68 MB | 29 MB | 17 MB |
-| git.git, 85 361 commits | 102 MB | 71 MB | 52 MB |
+| a small repository | 66 MB | 28 MB | 16 MB |
+| newway-erp, 7 063 commits | 84 MB | 48 MB | 38 MB |
+| git.git, 85 361 commits | 100 MB | 64 MB | 46 MB |
+
+Browsing does not add to it: stepping the selection through 500 commits, each
+loading its file list and a diff, moved resident memory by 1.2 MB after the
+first fifty rows had warmed GTK's caches.
 
 For scale, a running VS Code on the same machine was 1202 MB RSS / 917 MB PSS
 across 17 processes.
@@ -228,3 +233,80 @@ Verified against git 2.55 rather than assumed:
 * `HEAD` is not a revision until the first commit exists. On a freshly created
   repository it names a branch that is not there yet, and passing it to
   `git log` makes git reject the entire command rather than skip it.
+
+## Where the list lands after a refresh
+
+Jumping to HEAD on every refresh hid the thing the refresh was for: commits that
+arrive sit *above* HEAD, and so does the uncommitted-changes row. The rule is
+now in [`landing.rs`](crates/gg-app/src/landing.rs) and is three lines long:
+
+- first sight of a repository, or HEAD itself moved (checkout, commit, reset) -
+  land on HEAD
+- the top of the list changed while HEAD stayed put (a fetch, or the working
+  tree going dirty) - land on the top, so what arrived is on screen
+- nothing that matters moved - stay put, following the selected *commit* rather
+  than the row number
+
+## The Actions tab
+
+The one place this program talks to a network service, and it is kept narrow on
+purpose: it follows a single workflow run, and only when asked.
+
+Press **Check for a Run** and it looks for a run in progress on the current
+branch. From then on it polls every 30 seconds, showing each job and step as it
+goes, and reading each job's log the moment that job finishes. When the run
+ends - passed, failed, cancelled, whatever - it sends a desktop notification
+and stops polling. Nothing is polled while no run is going, so a window left
+open all day costs nothing.
+
+The log of the previous run stays until the next **Check for a Run**. It is
+deliberately not cleared when the notification is sent: the point is that you
+were somewhere else at that moment, and a failure is exactly what you came back
+to read.
+
+Two things it cannot do, because GitHub does not offer them:
+
+- **There is no log for a job that is still running.** `gh` says so itself:
+  "job N is still in progress; logs will be available when it is complete".
+  Step status updates continuously; log text arrives job by job.
+- **There is no streaming API.** "Live" means polling, which is what
+  `gh run watch` does too.
+
+### Running one
+
+**Run Workflow** asks GitHub to start a workflow. The dialog reads the
+workflow's own file and builds a field for each input it declares, labelled with
+the description the file gives it — so a deploy that takes an `image_tag` asks
+for an image tag, in its own words.
+
+A field whose name asks for a commit (`tag`, `sha`, `commit`, `ref`, `version`)
+is filled in with the tip of the upstream branch, since redeploying the build
+that is already on the registry is the usual reason to run one by hand. The
+commit selected in the graph is one button away for rolling back to an older
+build. Both are suggestions in an editable box; clearing it means whatever the
+workflow's own default is.
+
+Two refusals, on purpose: a workflow with no `workflow_dispatch` trigger cannot
+be run, and neither can one whose inputs are written in a form this reader does
+not understand. Dispatching a deploy with fields quietly missing is worse than
+saying so.
+
+Once dispatched, the new run is picked up and followed like any other.
+
+The tab only appears where `gh auth status` succeeds, so a machine that will
+never use it never sees it. Each job's log is capped at 512 KB, keeping the
+tail: a failure explains itself at the end.
+
+## Checking for leaks
+
+A refresh rebuilds every row on screen, so anything the rows hold on to is paid
+for again each time. `scripts/leak-check.sh` reloads a repository in a loop and
+fails if the allocator is holding more than a set budget per reload:
+
+```sh
+scripts/leak-check.sh ~/some/repo 150 60   # repository, reloads, KB budget
+```
+
+It needs a display, which is why it is a script rather than a test. The numbers
+come from a counting allocator and `mallinfo2`, compiled in only under
+`--features memprobe`, so the shipped binary carries none of it.

@@ -45,12 +45,20 @@ pub fn build(on_row_menu: OnRowMenu, on_ref_menu: ref_chip::OnMenu) -> CommitLis
 /// The gesture goes on each cell rather than on the column view because GTK4
 /// gives no way to map a coordinate back to a row; a `GtkListItem` always knows
 /// its own position.
+///
+/// The list item is held *weakly* on purpose. The item owns the child, the child
+/// owns this controller, and the controller owns this closure; a strong handle
+/// here closes that loop and nothing in it is ever freed. Every refresh replaces
+/// the rows on screen, so a strong handle leaked a fresh set of cells each time
+/// — about 7 MB per refresh on a repository with seven thousand commits.
 fn attach_row_menu(child: &impl IsA<gtk::Widget>, item: &gtk::ListItem, on_menu: &OnRowMenu) {
     let gesture = gtk::GestureClick::new();
     gesture.set_button(gdk::BUTTON_SECONDARY);
-    let item = item.clone();
+    let item = item.downgrade();
     let on_menu = Rc::clone(on_menu);
     gesture.connect_pressed(move |gesture, _, x, y| {
+        // Gone means the row was recycled out from under the click.
+        let Some(item) = item.upgrade() else { return };
         let position = item.position();
         if position == gtk::INVALID_LIST_POSITION {
             return;

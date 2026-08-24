@@ -2,6 +2,9 @@
 
 pub mod askpass;
 pub mod config;
+pub mod landing;
+#[cfg(feature = "memprobe")]
+pub mod memprobe;
 pub mod model;
 pub mod palette;
 pub mod theme;

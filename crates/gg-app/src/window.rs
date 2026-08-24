@@ -7,14 +7,15 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use gg_core::git::actions::{GitAction, ResetMode, Step};
+use gg_core::ci::{Conclusion, Session};
 use gg_core::history::{LoadOptions, RowKind};
 use gg_core::model::{Head, Oid, RefKind};
 use gg_core::{History, Repo};
 use gtk::{gdk, gio, glib};
 
 use crate::model::HistoryModel;
-use crate::ui::{DetailsPane, DiffSide, commit_list, dialogs, menus, tools};
-use crate::{config, theme, worker};
+use crate::ui::{ActionsPane, DetailsPane, DiffSide, commit_list, dialogs, menus, tools};
+use crate::{config, landing, theme, worker};
 
 pub struct Window {
     pub window: adw::ApplicationWindow,
@@ -22,11 +23,21 @@ pub struct Window {
     selection: gtk::SingleSelection,
     view: gtk::ColumnView,
     details: Rc<DetailsPane>,
+    actions: Rc<ActionsPane>,
+    /// Commit details and the Actions tab share the lower half.
+    bottom_stack: gtk::Stack,
+    /// Hidden unless this repository can actually be watched.
+    switcher_row: gtk::Box,
+    /// The run being followed, shared with the pane that draws it.
+    ci_session: crate::ui::SharedSession,
+    /// The poll, alive only while a run is unfinished.
+    ci_timer: RefCell<Option<glib::SourceId>>,
     title: adw::WindowTitle,
     status: gtk::Label,
     spinner: gtk::Spinner,
     banner: adw::Banner,
     repo_button: gtk::MenuButton,
+    fetch_button: adw::SplitButton,
     branch_button: gtk::DropDown,
     /// The branch names behind the switcher, in the order it shows them.
     branch_names: RefCell<Vec<String>>,
@@ -38,7 +49,7 @@ pub struct Window {
     filling_branches: Cell<bool>,
     commit_button: gtk::Button,
     commit_push_button: gtk::Button,
-    pull_button: gtk::Button,
+    pull_button: adw::SplitButton,
     push_button: gtk::Button,
     pull_label: gtk::Label,
     push_label: gtk::Label,
@@ -133,17 +144,56 @@ impl Window {
         commit_group.append(&commit);
         commit_group.append(&commit_push);
 
-        let (fetch, _) =
-            tool_button("nwgg-fetch-symbolic", "Fetch", "Fetch from all remotes", "fetch");
-        let (pull, pull_label) =
-            tool_button("nwgg-pull-symbolic", "Pull", "Pull into the current branch", "pull");
+        // A split button: the plain click only brings things in, while the
+        // variants that *delete* refs sit behind the arrow where they have to be
+        // chosen on purpose.
+        let fetch = adw::SplitButton::builder()
+            .child(&tool_content("nwgg-fetch-symbolic", "Fetch"))
+            .tooltip_text("Fetch from all remotes")
+            .dropdown_tooltip("More fetch options")
+            .menu_model(&fetch_menu(&[]))
+            .build();
+        fetch.add_css_class("tool-button");
+        // A split button in a header bar is flat by default, which left Fetch
+        // looking unlike every other button beside it.
+        fetch.add_css_class("raised");
+        fetch.set_action_name(Some("win.git"));
+        fetch.set_action_target_value(Some(&("fetch", "").to_variant()));
+        // Pull carries the choice that decides what your history looks like
+        // afterwards, so merge, rebase and fast-forward-only are one click from
+        // the button rather than three clicks into a dialog.
+        let pull_content = tool_content("nwgg-pull-symbolic", "Pull");
+        let pull_label = pull_content
+            .last_child()
+            .and_downcast::<gtk::Label>()
+            .expect("tool_content ends with its caption");
+        let pull = adw::SplitButton::builder()
+            .child(&pull_content)
+            .tooltip_text("Pull into the current branch")
+            .dropdown_tooltip("Merge, rebase, or fast-forward only")
+            .menu_model(&pull_menu())
+            .build();
+        pull.add_css_class("tool-button");
+        pull.add_css_class("raised");
+        pull.set_action_name(Some("win.git"));
+        pull.set_action_target_value(Some(&("pull", "").to_variant()));
         let (push, push_label) =
             tool_button("nwgg-push-symbolic", "Push", "Push the current branch", "push");
+        // Push joins Commit and Commit & Push: the three of them are one
+        // sequence of thought, and Pull is not part of it.
+        commit_group.append(&push);
+
         let remote_group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         remote_group.add_css_class("linked");
-        remote_group.append(&fetch);
         remote_group.append(&pull);
-        remote_group.append(&push);
+
+        // Fetch and Reload both answer "show me what is actually there now",
+        // and neither writes anything, so they sit beside the repository and
+        // branch pickers rather than among the actions that change the tree.
+        let sync_group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        sync_group.add_css_class("linked");
+        sync_group.append(&refresh);
+        sync_group.append(&fetch);
 
         let menu = gio::Menu::new();
 
@@ -182,10 +232,9 @@ impl Window {
         let header = adw::HeaderBar::builder().title_widget(&title).build();
         header.pack_start(&repo_button);
         header.pack_start(&branch_button);
+        header.pack_start(&sync_group);
         // pack_end fills from the right, so the first packed sits furthest over.
-        // The five everyday actions end up immediately left of Reload.
         header.pack_end(&menu_button);
-        header.pack_end(&refresh);
         header.pack_end(&remote_group);
         header.pack_end(&commit_group);
         header.pack_end(&spinner);
@@ -202,6 +251,60 @@ impl Window {
         status.set_margin_bottom(3);
 
         let details = DetailsPane::new();
+
+        // The Actions tab shares the lower half with the commit details rather
+        // than taking room from the graph, which is still what the window is
+        // for.
+        let ci_session: crate::ui::SharedSession = Rc::new(RefCell::new(None));
+        let actions = {
+            let slot = Rc::clone(&slot);
+            let picked = Rc::clone(&slot);
+            ActionsPane::new(
+                Rc::clone(&ci_session),
+                Rc::new(move || {
+                    if let Some(window) = slot.borrow().as_ref() {
+                        window.start_ci_session();
+                    }
+                }),
+                Rc::new(move || {
+                    if let Some(window) = picked.borrow().as_ref() {
+                        window.open_run_workflow();
+                    }
+                }),
+            )
+        };
+
+        let bottom_stack = gtk::Stack::new();
+        bottom_stack.add_titled(&details.root, Some("commit"), "Commit");
+        bottom_stack.add_titled(&actions.root, Some("actions"), "Actions");
+        let switcher = gtk::StackSwitcher::builder()
+            .stack(&bottom_stack)
+            .halign(gtk::Align::Start)
+            .build();
+        // Hidden until a repository turns out to have gh available: one tab is
+        // not a choice, and the switcher would only be clutter.
+        let switcher_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        switcher_row.set_margin_start(6);
+        switcher_row.set_margin_end(6);
+        switcher_row.set_margin_top(4);
+        switcher_row.set_margin_bottom(2);
+        switcher_row.append(&switcher);
+        // The Actions controls share this row instead of taking one of their
+        // own; they show and hide with the tab they belong to.
+        switcher_row.append(&actions.bar);
+        switcher_row.set_visible(false);
+
+        {
+            let bar = actions.bar.clone();
+            bottom_stack.connect_visible_child_name_notify(move |stack| {
+                bar.set_visible(stack.visible_child_name().as_deref() == Some("actions"));
+            });
+        }
+
+        let bottom = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        bottom.append(&switcher_row);
+        bottom.append(&bottom_stack);
+
         let split = gtk::Paned::builder()
             .orientation(gtk::Orientation::Vertical)
             .position(config::get_i32("split-position").unwrap_or(360))
@@ -209,7 +312,7 @@ impl Window {
             .shrink_start_child(false)
             .shrink_end_child(false)
             .start_child(&scroller)
-            .end_child(&details.root)
+            .end_child(&bottom)
             .build();
 
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -236,11 +339,17 @@ impl Window {
             selection: list.selection,
             view: list.view,
             details,
+            actions,
+            bottom_stack,
+            switcher_row,
+            ci_session,
+            ci_timer: RefCell::new(None),
             title,
             status,
             spinner,
             banner,
             repo_button,
+            fetch_button: fetch,
             branch_button,
             branch_names: RefCell::new(Vec::new()),
             current_branch_name: Rc::new(RefCell::new(None)),
@@ -269,6 +378,378 @@ impl Window {
         this.install_theme_actions(app);
         this.remember_geometry(split);
         this
+    }
+
+    // ---- GitHub Actions ------------------------------------------------
+    //
+    // One run, followed from the moment the user asks until it ends. Nothing
+    // polls unless a run is actually going, so a window left open all day costs
+    // nothing.
+
+    /// How often to ask, once a run is being followed.
+    const CI_POLL_SECONDS: u32 = 30;
+    /// How much of one job's log to keep. Its tail: a failure explains itself
+    /// at the end, and a toolchain install can produce megabytes of prologue.
+    const CI_LOG_LIMIT: usize = 512 * 1024;
+
+    /// Show the Actions tab only where it can work.
+    /// Pull from the tracked remote without asking anything.
+    fn pull_now(self: &Rc<Self>, rebase: bool, ff_only: bool) {
+        let Some(branch) = self.current_branch() else {
+            dialogs::error(
+                &self.window,
+                "Not on a branch",
+                "HEAD is detached, so there is nothing to pull into. Check out a branch \
+                 first.",
+                None,
+            );
+            return;
+        };
+        let remote = self.remote_for(&branch);
+        if remote.is_empty() {
+            dialogs::error(
+                &self.window,
+                "No remote",
+                "This repository has no remote configured, so there is nowhere to pull from.",
+                None,
+            );
+            return;
+        }
+        // Follow the upstream when there is one: a branch tracking
+        // origin/main pulls main, whatever it is called locally.
+        let remote_branch = self
+            .upstream_of(&branch)
+            .and_then(|u| u.split_once('/').map(|(_, b)| b.to_string()))
+            .unwrap_or_else(|| branch.clone());
+        self.run(GitAction::Pull { remote, branch: remote_branch, rebase, ff_only });
+    }
+
+    fn refresh_ci_availability(self: &Rc<Self>) {
+        let Some(path) = self.repo.borrow().as_ref().map(|r| r.work_tree.clone()) else {
+            self.switcher_row.set_visible(false);
+            return;
+        };
+        let rx = worker::ci_ready(path);
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let ready = rx.recv().await.unwrap_or(false);
+            this.switcher_row.set_visible(ready);
+            if !ready {
+                this.bottom_stack.set_visible_child_name("commit");
+            }
+        });
+    }
+
+    /// Begin following whatever is running on the current branch.
+    ///
+    /// This is also where the previous session's log is thrown away. Not when
+    /// the last run ended: the whole point is that the user is elsewhere when
+    /// that happens, and coming back to an empty pane would lose exactly the
+    /// output they were called back to read.
+    fn start_ci_session(self: &Rc<Self>) {
+        self.stop_ci_timer();
+        self.ci_session.replace(None);
+        self.actions.clear();
+
+        let path = self.repo.borrow().as_ref().map(|r| r.work_tree.clone());
+        let branch = self.current_branch_name.borrow().clone();
+        let (Some(path), Some(branch)) = (path, branch) else {
+            self.actions.set_status("HEAD is detached, so there is no branch to follow.");
+            return;
+        };
+
+        self.actions.set_status("Looking for a run\u{2026}");
+        let rx = worker::ci_active_run(path, branch.clone());
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            match rx.recv().await {
+                Ok(Ok(Some(run))) => {
+                    this.actions
+                        .set_status(&format!("{} #{} \u{2014} following", run.workflow, run.number));
+                    this.actions.set_subtitle(&run.title);
+                    this.ci_session.replace(Some(Session::new(run)));
+                    this.poll_ci();
+                    this.start_ci_timer();
+                }
+                Ok(Ok(None)) => this
+                    .actions
+                    .set_status(&format!("Nothing is running on {branch} right now.")),
+                Ok(Err(error)) => this.actions.set_status(&error),
+                Err(_) => {}
+            }
+        });
+    }
+
+    fn poll_ci(self: &Rc<Self>) {
+        let path = self.repo.borrow().as_ref().map(|r| r.work_tree.clone());
+        let run_id = self.ci_session.borrow().as_ref().map(|s| s.run().id);
+        let (Some(path), Some(run_id)) = (path, run_id) else { return };
+
+        let rx = worker::ci_snapshot(path.clone(), run_id);
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let Ok(result) = rx.recv().await else { return };
+            let snapshot = match result {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    // Stop rather than hammer an endpoint that is refusing us.
+                    this.actions.set_status(&error);
+                    this.stop_ci_timer();
+                    return;
+                }
+            };
+
+            let progress = match this.ci_session.borrow_mut().as_mut() {
+                Some(session) => session.apply(snapshot),
+                None => return,
+            };
+            this.actions.refresh();
+
+            for job_id in progress.logs_ready {
+                let name = this
+                    .ci_session
+                    .borrow()
+                    .as_ref()
+                    .and_then(|s| s.jobs().iter().find(|j| j.id == job_id).map(|j| j.name.clone()))
+                    .unwrap_or_default();
+                let rx = worker::ci_job_log(path.clone(), job_id, name, Self::CI_LOG_LIMIT);
+                let this = Rc::clone(&this);
+                glib::spawn_future_local(async move {
+                    let Ok((job_id, result)) = rx.recv().await else { return };
+                    let text = result
+                        .unwrap_or_else(|error| format!("Could not read this log.\n\n{error}"));
+                    if let Some(session) = this.ci_session.borrow_mut().as_mut() {
+                        session.store_log(job_id, text);
+                    }
+                    this.actions.refresh();
+                });
+            }
+
+            if let Some(outcome) = progress.finished {
+                this.stop_ci_timer();
+                this.announce_ci_result(&outcome);
+            }
+        });
+    }
+
+    /// The reason the tab exists: say so loudly enough to be noticed from
+    /// another application.
+    fn announce_ci_result(self: &Rc<Self>, outcome: &Conclusion) {
+        let Some((workflow, number, title)) = self.ci_session.borrow().as_ref().map(|s| {
+            (s.run().workflow.clone(), s.run().number, s.run().title.clone())
+        }) else {
+            return;
+        };
+
+        let heading = format!("{workflow} #{number} {}", outcome.describe());
+        self.actions.set_status(&heading);
+
+        let notification = gio::Notification::new(&heading);
+        notification.set_body(Some(&title));
+        notification.set_icon(&gio::ThemedIcon::new("dev.nwgg.GitGraph"));
+        // A failure has to survive being missed for a minute; GNOME keeps an
+        // urgent notification on screen instead of sliding it away.
+        notification.set_priority(if outcome.is_good() {
+            gio::NotificationPriority::Normal
+        } else {
+            gio::NotificationPriority::Urgent
+        });
+        if let Some(app) = self.window.application() {
+            app.send_notification(Some("ci-run"), &notification);
+        }
+    }
+
+    /// Offer to run a workflow: pick one, fill in what it declares, dispatch.
+    fn open_run_workflow(self: &Rc<Self>) {
+        let Some(path) = self.repo.borrow().as_ref().map(|r| r.work_tree.clone()) else { return };
+        self.actions.set_status("Reading the workflow list\u{2026}");
+
+        let rx = worker::ci_workflows(path.clone());
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let workflows = match rx.recv().await {
+                Ok(Ok(list)) if !list.is_empty() => list,
+                Ok(Ok(_)) => {
+                    this.actions.set_status("This repository has no workflows.");
+                    return;
+                }
+                Ok(Err(error)) => {
+                    this.actions.set_status(&error);
+                    return;
+                }
+                Err(_) => return,
+            };
+            this.actions.set_status("");
+
+            let default_ref = this
+                .current_branch_name
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| "main".to_string());
+            // The commit under the cursor, offered as a one-click fill: asking
+            // for an old build back means naming the commit it was built from.
+            let selected = this.selected_commit_oid().map(|oid| oid.to_string());
+            let suggested = this
+                .tip_for_dispatch(&default_ref)
+                .map(|(name, oid)| (name, oid.to_string()));
+
+            let dialog: Rc<RefCell<Option<Rc<crate::ui::RunWorkflow>>>> =
+                Rc::new(RefCell::new(None));
+
+            let picked = {
+                let this = Rc::clone(&this);
+                let path = path.clone();
+                let dialog = Rc::clone(&dialog);
+                Rc::new(move |workflow_id: u64| {
+                    let rx = worker::ci_dispatch_inputs(path.clone(), workflow_id);
+                    let dialog = Rc::clone(&dialog);
+                    let this = Rc::clone(&this);
+                    glib::spawn_future_local(async move {
+                        let Ok((_, result)) = rx.recv().await else { return };
+                        match result {
+                            Ok(dispatch) => {
+                                if let Some(d) = dialog.borrow().as_ref() {
+                                    d.set_dispatch(dispatch);
+                                }
+                            }
+                            Err(error) => this.actions.set_status(&error),
+                        }
+                    });
+                }) as Rc<dyn Fn(u64)>
+            };
+
+            let run = {
+                let this = Rc::clone(&this);
+                let path = path.clone();
+                let dialog = Rc::clone(&dialog);
+                Rc::new(
+                    move |workflow_id: u64, git_ref: String, inputs: Vec<(String, String)>| {
+                        if let Some(d) = dialog.borrow().as_ref() {
+                            d.close();
+                        }
+                        this.dispatch_workflow(path.clone(), workflow_id, git_ref, inputs);
+                    },
+                ) as Rc<dyn Fn(u64, String, Vec<(String, String)>)>
+            };
+
+            let built = crate::ui::RunWorkflow::show(
+                &this.window,
+                workflows,
+                &default_ref,
+                selected,
+                suggested,
+                picked,
+                run,
+            );
+            dialog.replace(Some(built));
+        });
+    }
+
+    /// Send the dispatch, then follow whatever run it produced.
+    fn dispatch_workflow(
+        self: &Rc<Self>,
+        path: PathBuf,
+        workflow_id: u64,
+        git_ref: String,
+        inputs: Vec<(String, String)>,
+    ) {
+        self.stop_ci_timer();
+        self.ci_session.replace(None);
+        self.actions.clear();
+        self.bottom_stack.set_visible_child_name("actions");
+        self.actions.set_status("Asking GitHub to start it\u{2026}");
+
+        let rx = worker::ci_dispatch(path, workflow_id, git_ref, inputs);
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            match rx.recv().await {
+                Ok(Ok(Some(run))) => {
+                    this.actions
+                        .set_status(&format!("{} #{} \u{2014} following", run.workflow, run.number));
+                    this.actions.set_subtitle(&run.title);
+                    this.ci_session.replace(Some(Session::new(run)));
+                    this.poll_ci();
+                    this.start_ci_timer();
+                }
+                // The dispatch went through; only the hunt for its run did not.
+                Ok(Ok(None)) => this.actions.set_status(
+                    "Started, but the new run has not appeared yet. Press Check for a Run.",
+                ),
+                Ok(Err(error)) => this.actions.set_status(&error),
+                Err(_) => {}
+            }
+        });
+    }
+
+    /// The commit at the tip of what a dispatch would run against.
+    ///
+    /// The upstream for preference — `origin/main` rather than the local
+    /// `main` — because a workflow redeploys a build made from what GitHub
+    /// has, and the local branch can be ahead of it.
+    fn tip_for_dispatch(&self, branch: &str) -> Option<(String, Oid)> {
+        let history = self.history.borrow();
+        let history = history.as_ref()?;
+        let upstream = history
+            .refs
+            .iter()
+            .find(|r| r.kind == RefKind::LocalBranch && r.short_name == branch)
+            .and_then(|r| r.tracking.upstream.clone());
+
+        if let Some(name) = upstream
+            && let Some(git_ref) = history
+                .refs
+                .iter()
+                .find(|r| r.kind == RefKind::RemoteBranch && r.short_name == name)
+        {
+            return Some((git_ref.short_name.clone(), git_ref.target));
+        }
+        history
+            .refs
+            .iter()
+            .find(|r| r.kind == RefKind::LocalBranch && r.short_name == branch)
+            .map(|r| (r.short_name.clone(), r.target))
+    }
+
+    /// The commit currently selected in the graph, if a real one is.
+    fn selected_commit_oid(&self) -> Option<Oid> {
+        let history = self.history.borrow();
+        let history = history.as_ref()?;
+        let row = self.selection.selected();
+        if row == gtk::INVALID_LIST_POSITION {
+            return None;
+        }
+        commit_oid_at(history, row as usize)
+    }
+
+    fn start_ci_timer(self: &Rc<Self>) {
+        let this = Rc::clone(self);
+        let id = glib::timeout_add_seconds_local(Self::CI_POLL_SECONDS, move || {
+            this.poll_ci();
+            glib::ControlFlow::Continue
+        });
+        self.ci_timer.replace(Some(id));
+    }
+
+    /// Development hook: open the tab and start a session without a click.
+    ///
+    /// It deliberately cannot send a test notification. It used to, and that
+    /// put a notification reading "Deploy failed" on a real desktop while its
+    /// owner was working — a false alarm from the one feature whose whole job
+    /// is to be trusted when it interrupts you. The notification path is
+    /// covered by tests and by watching a real run instead.
+    #[cfg(feature = "memprobe")]
+    pub fn ci_demo(self: &Rc<Self>, what: &str) {
+        self.bottom_stack.set_visible_child_name("actions");
+        match what {
+            "dispatch" => self.open_run_workflow(),
+            _ => self.start_ci_session(),
+        }
+    }
+
+    fn stop_ci_timer(&self) {
+        if let Some(id) = self.ci_timer.take() {
+            id.remove();
+        }
     }
 
     fn connect_branch_switcher(self: &Rc<Self>) {
@@ -534,6 +1015,20 @@ impl Window {
 
     fn show(self: &Rc<Self>, loaded: worker::Loaded) {
         let worker::Loaded { mut repo, history, elapsed } = loaded;
+
+        // Read the history about to be replaced, while it is still here.
+        let (had_history, head_before, top_before, kept) = match self.history.borrow().as_ref()
+        {
+            None => (false, None, landing::Top::default(), None),
+            Some(old) => {
+                let selected = self.selection.selected();
+                let kept = ((selected != gtk::INVALID_LIST_POSITION)
+                    && (selected as usize) < old.row_count())
+                    .then(|| commit_oid_at(old, selected as usize))
+                    .flatten();
+                (true, old.head.as_ref().and_then(Head::oid), top_of(old), kept)
+            }
+        };
         // Everything run against this repository from now on can ask for a
         // password through the window.
         repo.set_env(self.askpass_env.borrow().clone());
@@ -565,25 +1060,45 @@ impl Window {
             history.heap_bytes() as f64 / 1_048_576.0,
         ));
 
+        self.fetch_button.set_menu_model(Some(&fetch_menu(&self.remote_names_of(&history))));
         self.fill_branch_switcher(&history);
         self.update_remote_buttons(&history);
         self.details.clear();
+        let landing = landing::choose(
+            had_history,
+            head_before,
+            history.head.as_ref().and_then(Head::oid),
+            top_before,
+            top_of(&history),
+        );
+        let newest_row = history.meta.iter().position(|m| m.kind == RowKind::Commit);
+        let landing_row = match landing {
+            landing::Landing::Head => history.head_row().or(newest_row).unwrap_or(0),
+            // The very top, whatever is there: a commit that arrived, or the
+            // working tree row above it.
+            landing::Landing::Top => 0,
+            landing::Landing::Keep => kept
+                .and_then(|oid| history.row_for_oid(&oid))
+                .or_else(|| history.head_row())
+                .unwrap_or(0),
+        };
+
+        #[cfg(feature = "memprobe")]
+        eprintln!("landing {landing:?} row={landing_row}");
+
         self.model.set_history(Arc::clone(&history));
         self.history.replace(Some(history));
         config::remember_repository(&repo.work_tree.to_string_lossy());
         self.repo_button.set_menu_model(Some(&repository_menu()));
         self.repo.replace(Some(repo));
+        self.refresh_ci_availability();
 
-        // Land where the user actually is. The topmost row is the newest commit
-        // across every branch, which on a busy repository is usually somebody
-        // else's work.
         if self.model.n_items() > 0 {
-            let row = self.history.borrow().as_ref().and_then(|h| h.head_row()).unwrap_or(0);
             // `SELECT` rather than a separate `set_selected`: selecting before
             // the view has bound its rows raced with the list settling, and
             // landed on whatever row happened to be under the anchor instead.
             self.view.scroll_to(
-                row as u32,
+                landing_row as u32,
                 None,
                 gtk::ListScrollFlags::SELECT | gtk::ListScrollFlags::FOCUS,
                 None,
@@ -976,6 +1491,19 @@ impl Window {
             // Put the local branch back onto its remote counterpart. Which git
             // command that is depends on whether it is the branch checked out:
             // one moves the working tree, the other only moves a pointer.
+            // Reset where you stand onto another branch, local or remote.
+            "branch-reset-soft" => self.run(GitAction::Reset {
+                target: target.to_string(),
+                mode: ResetMode::Soft,
+            }),
+            "branch-reset-mixed" => self.run(GitAction::Reset {
+                target: target.to_string(),
+                mode: ResetMode::Mixed,
+            }),
+            "branch-reset-hard" => self.run(GitAction::Reset {
+                target: target.to_string(),
+                mode: ResetMode::Hard,
+            }),
             "remote-reset-local" => {
                 let local = target.split_once('/').map(|(_, r)| r).unwrap_or(target).to_string();
                 if self.current_branch().as_deref() == Some(local.as_str()) {
@@ -1153,7 +1681,30 @@ impl Window {
             "wip-clean" => self.run(GitAction::CleanUntracked { directories: true }),
 
             // -- remotes ---------------------------------------------------
-            "fetch" => self.run(GitAction::Fetch { remote: None, prune: true }),
+            "fetch" => {
+                self.run(GitAction::Fetch { remote: None, prune: false, prune_tags: false })
+            }
+            "fetch-prune" => {
+                self.run(GitAction::Fetch { remote: None, prune: true, prune_tags: false })
+            }
+            "fetch-prune-tags" => {
+                self.run(GitAction::Fetch { remote: None, prune: true, prune_tags: true })
+            }
+            "fetch-remote" => self.run(GitAction::Fetch {
+                remote: Some(target.to_string()),
+                prune: false,
+                prune_tags: false,
+            }),
+            "fetch-remote-prune" => self.run(GitAction::Fetch {
+                remote: Some(target.to_string()),
+                prune: true,
+                prune_tags: false,
+            }),
+            // Straight from the dropdown: the remote and branch are the ones the
+            // dialog would have offered anyway, so asking again adds nothing.
+            "pull-merge" => self.pull_now(false, false),
+            "pull-rebase" => self.pull_now(true, false),
+            "pull-ff" => self.pull_now(false, true),
             "pull" | "push" => {
                 let Some(branch) = self.current_branch() else {
                     dialogs::error(
@@ -1694,7 +2245,13 @@ impl Window {
     /// Every remote this repository has, in git's order.
     fn remote_names(&self) -> Vec<String> {
         let history = self.history.borrow();
-        let Some(history) = history.as_ref() else { return Vec::new() };
+        match history.as_ref() {
+            Some(history) => self.remote_names_of(history),
+            None => Vec::new(),
+        }
+    }
+
+    fn remote_names_of(&self, history: &History) -> Vec<String> {
         let mut names: Vec<String> =
             history.refs.iter().filter_map(|r| r.remote.clone()).collect();
         names.sort();
@@ -1785,6 +2342,92 @@ impl Window {
         });
     }
 
+    /// Drive the interaction that is suspected of growing the heap, then say
+    /// what the allocator is holding.
+    ///
+    /// Selecting a row is what fans out into the details pane and a diff, so
+    /// stepping through rows exercises the same path a person does, only
+    /// without the pauses that hide a slow accumulation.
+    #[cfg(feature = "memprobe")]
+    pub fn soak(self: &Rc<Self>, mode: String, count: u32) {
+        use crate::memprobe;
+        let this = Rc::clone(self);
+        let step = Cell::new(0u32);
+        let waited = Cell::new(0u32);
+        glib::timeout_add_local(std::time::Duration::from_millis(150), move || {
+            let rows = match this.history.borrow().as_ref() {
+                Some(h) => h.row_count() as u32,
+                None => {
+                    waited.set(waited.get() + 1);
+                    return if waited.get() > 200 {
+                        eprintln!("memprobe: no repository loaded, giving up");
+                        glib::ControlFlow::Break
+                    } else {
+                        glib::ControlFlow::Continue
+                    };
+                }
+            };
+            if rows == 0 {
+                return glib::ControlFlow::Break;
+            }
+            let i = step.get();
+            if i == 0 {
+                memprobe::report("baseline");
+            }
+            if i >= count {
+                memprobe::report("end");
+                // The difference between these two lines is the part glibc was
+                // holding but could have returned.
+                memprobe::trim();
+                memprobe::report("end+trim");
+                if let Some(app) = this.window.application() {
+                    app.quit();
+                }
+                return glib::ControlFlow::Break;
+            }
+            match mode.as_str() {
+                // Every write operation ends in a reload, so this is the
+                // operation a working session repeats most.
+                "reload" => this.reload(),
+                // Switching repositories has to drop the whole previous
+                // history; if anything still holds it, this is where it shows.
+                "switch" => {
+                    let list = crate::config::recent_repositories();
+                    if list.len() >= 2 {
+                        this.open(std::path::PathBuf::from(&list[(i as usize) % 2]));
+                    }
+                }
+                // Just the model swap, with no git and no other refresh, to
+                // pin the leak on this one call.
+                "model" => {
+                    if let Some(h) = this.history.borrow().as_ref() {
+                        this.model.set_history(std::sync::Arc::clone(h));
+                    }
+                }
+                // The signal alone, without replacing the history behind it.
+                "changed" => {
+                    let n = this.model.n_items();
+                    this.model.items_changed(0, n, n);
+                }
+                // The same signal with the view detached, to say whether the
+                // memory is the model's or the widget's.
+                "detached" => {
+                    if i == 0 {
+                        this.view.set_model(None::<&gtk::SingleSelection>);
+                    }
+                    let n = this.model.n_items();
+                    this.model.items_changed(0, n, n);
+                }
+                _ => this.selection.set_selected(i % rows),
+            }
+            step.set(i + 1);
+            if (i + 1) % 25 == 0 {
+                memprobe::report(&format!("row{}", i + 1));
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
     /// Render the window to a PNG and quit.
     ///
     /// A development aid, driven by `NWGG_SCREENSHOT`: it renders the widget
@@ -1795,6 +2438,13 @@ impl Window {
         // Polling rather than a fixed delay: a fixed wait is a guess about how
         // long the compositor and git will take, and it lost that race roughly
         // two runs in three whenever the machine was busy.
+        // Some things worth photographing arrive over the network. A minimum
+        // wait, in milliseconds, gives them time without turning the ordinary
+        // case into a fixed delay.
+        let least = std::env::var("NWGG_SCREENSHOT_AFTER")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .map_or(6, |ms| ms / 200);
         let attempts = Cell::new(0u32);
         glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
             attempts.set(attempts.get() + 1);
@@ -1802,8 +2452,8 @@ impl Window {
                 && this.history.borrow().is_some()
                 // A few extra ticks so the list has bound its rows and the
                 // details pane has come back from git.
-                && attempts.get() >= 6;
-            let give_up = attempts.get() > 60;
+                && attempts.get() >= least;
+            let give_up = attempts.get() > least + 60;
 
             if !ready && !give_up {
                 return glib::ControlFlow::Continue;
@@ -1850,6 +2500,28 @@ impl Window {
             }
         }
     }
+}
+
+/// What is at the top of the list: the newest commit, and whether the working
+/// tree row is sitting above it.
+fn top_of(history: &History) -> landing::Top {
+    landing::Top {
+        uncommitted: history.meta.first().is_some_and(|m| m.kind == RowKind::Uncommitted),
+        commit: history
+            .meta
+            .iter()
+            .find(|m| m.kind == RowKind::Commit)
+            .map(|m| history.store.oid(m.id)),
+    }
+}
+
+/// The commit on a row, or `None` for the synthetic rows that are not commits.
+fn commit_oid_at(history: &History, row: usize) -> Option<Oid> {
+    history
+        .meta
+        .get(row)
+        .filter(|m| m.kind == RowKind::Commit)
+        .map(|m| history.store.oid(m.id))
 }
 
 /// The repository switcher's menu: what was open before, then the ways to get
@@ -1935,9 +2607,58 @@ fn menu_item(label: &str, verb: &str) -> gio::MenuItem {
     item
 }
 
-/// A header button with its caption under the icon. The caption is returned so
-/// callers that update it later do not have to dig it back out of the tree.
-fn tool_button(icon: &str, caption: &str, tooltip: &str, verb: &str) -> (gtk::Button, gtk::Label) {
+/// The fetch button's dropdown. Naming the remotes individually matters once a
+/// repository has more than one: fetching all of them can be slow, and often
+/// only one is the point.
+/// What Pull can mean. Each of these ends with your work in a different shape,
+/// which is why they are named rather than hidden behind a checkbox.
+fn pull_menu() -> gio::Menu {
+    let menu = gio::Menu::new();
+
+    let ways = gio::Menu::new();
+    ways.append_item(&menu_item("Pull and Merge", "pull-merge"));
+    ways.append_item(&menu_item("Pull and Rebase", "pull-rebase"));
+    ways.append_item(&menu_item("Pull, Fast-Forward Only", "pull-ff"));
+    menu.append_section(None, &ways);
+
+    let more = gio::Menu::new();
+    more.append_item(&menu_item("Pull\u{2026}", "pull"));
+    menu.append_section(None, &more);
+    menu
+}
+
+fn fetch_menu(remotes: &[String]) -> gio::Menu {
+    let menu = gio::Menu::new();
+
+    let all = gio::Menu::new();
+    all.append_item(&menu_item("Fetch All Remotes", "fetch"));
+    all.append_item(&menu_item("Fetch and Prune All", "fetch-prune"));
+    all.append_item(&menu_item("Fetch and Prune Tags Too", "fetch-prune-tags"));
+    menu.append_section(None, &all);
+
+    if remotes.len() > 1 {
+        let each = gio::Menu::new();
+        for remote in remotes {
+            let item = gio::MenuItem::new(Some(&format!("Fetch {remote}")), None);
+            item.set_action_and_target_value(
+                Some("win.git"),
+                Some(&("fetch-remote", remote.as_str()).to_variant()),
+            );
+            each.append_item(&item);
+            let pruned = gio::MenuItem::new(Some(&format!("Fetch and Prune {remote}")), None);
+            pruned.set_action_and_target_value(
+                Some("win.git"),
+                Some(&("fetch-remote-prune", remote.as_str()).to_variant()),
+            );
+            each.append_item(&pruned);
+        }
+        menu.append_section(Some("Individually"), &each);
+    }
+    menu
+}
+
+/// The icon-above-caption content used by every header button.
+fn tool_content(icon: &str, caption: &str) -> gtk::Box {
     let image = gtk::Image::from_icon_name(icon);
     image.set_pixel_size(16);
     let label = gtk::Label::new(Some(caption));
@@ -1948,6 +2669,17 @@ fn tool_button(icon: &str, caption: &str, tooltip: &str, verb: &str) -> (gtk::Bu
     content.set_valign(gtk::Align::Center);
     content.append(&image);
     content.append(&label);
+    content
+}
+
+/// A header button with its caption under the icon. The caption is returned so
+/// callers that update it later do not have to dig it back out of the tree.
+fn tool_button(icon: &str, caption: &str, tooltip: &str, verb: &str) -> (gtk::Button, gtk::Label) {
+    let content = tool_content(icon, caption);
+    let label = content
+        .last_child()
+        .and_downcast::<gtk::Label>()
+        .expect("tool_content ends with its caption");
 
     let button = gtk::Button::builder().child(&content).tooltip_text(tooltip).build();
     button.add_css_class("tool-button");

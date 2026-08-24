@@ -14,6 +14,11 @@ path = "src/lib.rs"
 name = "nw-git-graph"
 path = "src/main.rs"
 
+[features]
+# Heap accounting for leak hunts. Off by default: it adds an atomic to
+# every allocation.
+memprobe = []
+
 [dependencies]
 gg-core.workspace = true
 # Feature gates match what Fedora 44 ships: GTK 4.22, libadwaita 1.9,

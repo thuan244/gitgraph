@@ -4,6 +4,7 @@
 //! the graph layout and every output parser — testable with plain `cargo test`
 //! and no display server.
 
+pub mod ci;
 pub mod git;
 pub mod graph;
 pub mod history;

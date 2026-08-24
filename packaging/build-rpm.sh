@@ -20,6 +20,13 @@ for tool in rpmbuild cargo; do
   }
 done
 
+# The AppStream release list is what GNOME Software shows. Deriving it from the
+# changelog here means it cannot be forgotten; the script also refuses to build
+# when the newest changelog entry does not match the version being packaged.
+python3 "$root/packaging/sync-metainfo.py"
+# A menu entry that dispatches nowhere is invisible until someone clicks it.
+python3 "$root/scripts/verb-audit.py"
+
 # A version bump edits Cargo.toml but leaves Cargo.lock recording the old one,
 # and `cargo vendor --locked` then refuses to proceed. Refreshing the workspace
 # entries first costs nothing and needs no network.
