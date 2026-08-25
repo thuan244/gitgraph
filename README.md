@@ -272,6 +272,22 @@ Two things it cannot do, because GitHub does not offer them:
 - **There is no streaming API.** "Live" means polling, which is what
   `gh run watch` does too.
 
+### Reading a run that already finished
+
+The picker beside the buttons holds the five most recent runs, newest first,
+narrowed to the branch in hand. Its last entry widens it to every branch, and
+narrows it back. Pressing **Check for a Run** opens whatever is still going, and
+when nothing is, the newest run — which after a failed build is the failed
+build, and is what anyone opening this tab has come to read.
+
+A run that was already over when it was opened is never announced: reading
+yesterday's failed deploy must not put "deploy failed" on the desktop as though
+it had just happened.
+
+Logs are read when someone looks at them rather than downloaded as jobs finish.
+A run with ten jobs is several megabytes, and the person reading why a deploy
+broke wants one of them.
+
 ### Running one
 
 **Run Workflow** asks GitHub to start a workflow. The dialog reads the
@@ -296,6 +312,40 @@ Once dispatched, the new run is picked up and followed like any other.
 The tab only appears where `gh auth status` succeeds, so a machine that will
 never use it never sees it. Each job's log is capped at 512 KB, keeping the
 tail: a failure explains itself at the end.
+
+## Which account a repository belongs to
+
+One machine, two GitHub accounts, and three separate things that decide which
+one you are acting as: `user.name`/`user.email` put a name on the commit, the
+SSH key decides which account may push, and the `gh` account decides whose eyes
+the Actions tab sees through. Getting one right and another wrong is the failure
+this exists to prevent — a commit authored by the work account, pushed with the
+personal key.
+
+**☰ → Repository Settings…** sets all three together, and says where the current
+values come from: a repository quietly inheriting the work email from
+`~/.gitconfig` looks exactly like one deliberately set to it.
+
+Everything is written to the repository's own `.git/config`:
+
+```
+user.name, user.email
+core.sshCommand = ssh -i '<key>' -o IdentitiesOnly=yes
+nwgg.ghAccount  = <account>
+```
+
+So a commit made from a terminal is the same commit as one made from here — a
+setting only this window honoured would be a second place to get it wrong.
+`IdentitiesOnly=yes` is the part that matters for the key: without it ssh offers
+every key the agent holds and the server takes the first that works, which on a
+machine with two GitHub accounts is a coin toss. Leaving a field empty *unsets*
+it, so the repository goes back to inheriting — which is what most repositories
+should do.
+
+The gh account is applied by reading that account's token out of gh's own
+keyring for the one invocation, not by `gh auth switch`: switching would change
+which account every other program on the machine is using, which is far too much
+to do because someone opened a repository.
 
 ## Checking for leaks
 

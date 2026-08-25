@@ -14,7 +14,7 @@ use gg_core::{History, Repo};
 use gtk::{gdk, gio, glib};
 
 use crate::model::HistoryModel;
-use crate::ui::{ActionsPane, DetailsPane, DiffSide, commit_list, dialogs, menus, tools};
+use crate::ui::{ActionsPane, DetailsPane, DiffSide, RunChoice, commit_list, dialogs, menus, tools};
 use crate::{config, landing, theme, worker};
 
 pub struct Window {
@@ -32,6 +32,8 @@ pub struct Window {
     ci_session: crate::ui::SharedSession,
     /// The poll, alive only while a run is unfinished.
     ci_timer: RefCell<Option<glib::SourceId>>,
+    /// Whether the run list is narrowed to the branch in hand.
+    ci_branch_only: Cell<bool>,
     title: adw::WindowTitle,
     status: gtk::Label,
     spinner: gtk::Spinner,
@@ -205,6 +207,7 @@ impl Window {
         menu.append_section(Some("Tools"), &tools);
 
         let repository = gio::Menu::new();
+        repository.append_item(&menu_item("Repository Settings\u{2026}", "repo-settings"));
         repository.append_item(&menu_item("Create Patches\u{2026}", "patch-create"));
         repository.append_item(&menu_item("Apply Patch\u{2026}", "patch-apply"));
         repository.append_item(&menu_item("Export Archive\u{2026}", "archive"));
@@ -258,7 +261,9 @@ impl Window {
         let ci_session: crate::ui::SharedSession = Rc::new(RefCell::new(None));
         let actions = {
             let slot = Rc::clone(&slot);
-            let picked = Rc::clone(&slot);
+            let dispatching = Rc::clone(&slot);
+            let picking = Rc::clone(&slot);
+            let logging = Rc::clone(&slot);
             ActionsPane::new(
                 Rc::clone(&ci_session),
                 Rc::new(move || {
@@ -267,8 +272,24 @@ impl Window {
                     }
                 }),
                 Rc::new(move || {
-                    if let Some(window) = picked.borrow().as_ref() {
+                    if let Some(window) = dispatching.borrow().as_ref() {
                         window.open_run_workflow();
+                    }
+                }),
+                Rc::new(move |choice| {
+                    if let Some(window) = picking.borrow().as_ref() {
+                        match choice {
+                            RunChoice::Open(id) => window.open_ci_run(id),
+                            RunChoice::Filter { branch_only } => {
+                                window.ci_branch_only.set(branch_only);
+                                window.start_ci_session();
+                            }
+                        }
+                    }
+                }),
+                Rc::new(move |job_id| {
+                    if let Some(window) = logging.borrow().as_ref() {
+                        window.fetch_ci_log(job_id);
                     }
                 }),
             )
@@ -344,6 +365,7 @@ impl Window {
             switcher_row,
             ci_session,
             ci_timer: RefCell::new(None),
+            ci_branch_only: Cell::new(true),
             title,
             status,
             spinner,
@@ -388,6 +410,8 @@ impl Window {
 
     /// How often to ask, once a run is being followed.
     const CI_POLL_SECONDS: u32 = 30;
+    /// How many recent runs the picker offers.
+    const CI_RUN_LIMIT: usize = 5;
     /// How much of one job's log to keep. Its tail: a failure explains itself
     /// at the end, and a toolchain install can produce megabytes of prologue.
     const CI_LOG_LIMIT: usize = 512 * 1024;
@@ -451,32 +475,121 @@ impl Window {
         self.ci_session.replace(None);
         self.actions.clear();
 
-        let path = self.repo.borrow().as_ref().map(|r| r.work_tree.clone());
+        let Some(path) = self.repo.borrow().as_ref().map(|r| r.work_tree.clone()) else { return };
         let branch = self.current_branch_name.borrow().clone();
-        let (Some(path), Some(branch)) = (path, branch) else {
-            self.actions.set_status("HEAD is detached, so there is no branch to follow.");
-            return;
+        // Narrowed to the branch in hand by default, because that is where the
+        // run you are waiting for is. A detached HEAD has no branch to narrow
+        // to, so it sees everything.
+        let filter = match (self.ci_branch_only.get(), &branch) {
+            (true, Some(branch)) => Some(branch.clone()),
+            _ => None,
         };
 
-        self.actions.set_status("Looking for a run\u{2026}");
-        let rx = worker::ci_active_run(path, branch.clone());
+        self.actions.set_status("Looking for runs\u{2026}");
+        let rx = worker::ci_recent_runs(path, filter.clone(), Self::CI_RUN_LIMIT);
         let this = Rc::clone(self);
         glib::spawn_future_local(async move {
-            match rx.recv().await {
-                Ok(Ok(Some(run))) => {
-                    this.actions
-                        .set_status(&format!("{} #{} \u{2014} following", run.workflow, run.number));
-                    this.actions.set_subtitle(&run.title);
-                    this.ci_session.replace(Some(Session::new(run)));
-                    this.poll_ci();
-                    this.start_ci_timer();
+            let runs = match rx.recv().await {
+                Ok(Ok(runs)) => runs,
+                Ok(Err(error)) => {
+                    this.actions.set_status(&error);
+                    return;
                 }
-                Ok(Ok(None)) => this
-                    .actions
-                    .set_status(&format!("Nothing is running on {branch} right now.")),
-                Ok(Err(error)) => this.actions.set_status(&error),
-                Err(_) => {}
+                Err(_) => return,
+            };
+
+            if runs.is_empty() {
+                this.actions.set_runs(Vec::new(), filter.as_deref(), None);
+                this.actions.set_status(&match &filter {
+                    Some(branch) => format!("No workflow runs on {branch}."),
+                    None => "This repository has no workflow runs.".to_string(),
+                });
+                return;
             }
+
+            // Whatever is still going, else the newest — which after a failed
+            // build is the failed build, and is what someone opening this tab
+            // has come to read.
+            let opening = runs
+                .iter()
+                .find(|r| r.phase != gg_core::ci::Phase::Done)
+                .unwrap_or(&runs[0])
+                .id;
+            this.actions.set_runs(runs, filter.as_deref(), Some(opening));
+            this.open_ci_run(opening);
+        });
+    }
+
+    /// Show one run: follow it if it is still going, read it if it is over.
+    fn open_ci_run(self: &Rc<Self>, run_id: u64) {
+        self.stop_ci_timer();
+        self.ci_session.replace(None);
+        self.actions.clear();
+        self.actions.mark_run(run_id);
+        self.actions.set_status("Reading the run\u{2026}");
+
+        let Some(path) = self.repo.borrow().as_ref().map(|r| r.work_tree.clone()) else { return };
+        let rx = worker::ci_snapshot(path, run_id);
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let snapshot = match rx.recv().await {
+                Ok(Ok(snapshot)) => snapshot,
+                Ok(Err(error)) => {
+                    this.actions.set_status(&error);
+                    return;
+                }
+                Err(_) => return,
+            };
+
+            let run = snapshot.run.clone();
+            let mut session = Session::new(run.clone());
+            session.apply(snapshot);
+            let over = session.finished().is_some();
+            this.ci_session.replace(Some(session));
+
+            this.actions.set_subtitle(&run.title);
+            this.actions.set_status(&match (over, run.conclusion.as_ref()) {
+                (true, Some(c)) => format!("{} #{} {}", run.workflow, run.number, c.describe()),
+                (true, None) => format!("{} #{} finished", run.workflow, run.number),
+                (false, _) => format!("{} #{} \u{2014} following", run.workflow, run.number),
+            });
+            this.actions.refresh();
+
+            // Only a run that is still going is worth asking GitHub about again.
+            if !over {
+                this.start_ci_timer();
+            }
+        });
+    }
+
+    /// Read one job's log, because somebody is looking at it.
+    fn fetch_ci_log(self: &Rc<Self>, job_id: u64) {
+        let Some(path) = self.repo.borrow().as_ref().map(|r| r.work_tree.clone()) else { return };
+        let name = {
+            let mut session = self.ci_session.borrow_mut();
+            let Some(session) = session.as_mut() else { return };
+            // Already held, already asked for, or not finished yet.
+            if !session.request_log(job_id) {
+                return;
+            }
+            session
+                .jobs()
+                .iter()
+                .find(|j| j.id == job_id)
+                .map(|j| j.name.clone())
+                .unwrap_or_default()
+        };
+
+        let rx = worker::ci_job_log(path, job_id, name, Self::CI_LOG_LIMIT);
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let Ok((job_id, result)) = rx.recv().await else { return };
+            let text =
+                result.unwrap_or_else(|error| format!("Could not read this log.\n\n{error}"));
+            if let Some(session) = this.ci_session.borrow_mut().as_mut() {
+                session.store_log(job_id, text);
+            }
+            this.actions.refresh();
         });
     }
 
@@ -504,26 +617,6 @@ impl Window {
                 None => return,
             };
             this.actions.refresh();
-
-            for job_id in progress.logs_ready {
-                let name = this
-                    .ci_session
-                    .borrow()
-                    .as_ref()
-                    .and_then(|s| s.jobs().iter().find(|j| j.id == job_id).map(|j| j.name.clone()))
-                    .unwrap_or_default();
-                let rx = worker::ci_job_log(path.clone(), job_id, name, Self::CI_LOG_LIMIT);
-                let this = Rc::clone(&this);
-                glib::spawn_future_local(async move {
-                    let Ok((job_id, result)) = rx.recv().await else { return };
-                    let text = result
-                        .unwrap_or_else(|error| format!("Could not read this log.\n\n{error}"));
-                    if let Some(session) = this.ci_session.borrow_mut().as_mut() {
-                        session.store_log(job_id, text);
-                    }
-                    this.actions.refresh();
-                });
-            }
 
             if let Some(outcome) = progress.finished {
                 this.stop_ci_timer();
@@ -557,6 +650,52 @@ impl Window {
         if let Some(app) = self.window.application() {
             app.send_notification(Some("ci-run"), &notification);
         }
+    }
+
+    /// Which account this repository belongs to.
+    fn open_repo_settings(self: &Rc<Self>) {
+        let Some(repo) = self.repo.borrow().as_ref().map(|r| (r.work_tree.clone(), r.name()))
+        else {
+            return;
+        };
+        let (path, name) = repo;
+
+        let rx = worker::repo_account(path.clone());
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let Ok(account) = rx.recv().await else { return };
+            let saving = Rc::clone(&this);
+            let path = path.clone();
+            crate::ui::RepoSettings::show(
+                &this.window,
+                &name,
+                account.current,
+                account.keys,
+                account.accounts,
+                Rc::new(move |wanted| {
+                    let rx = worker::set_repo_account(path.clone(), wanted);
+                    let this = Rc::clone(&saving);
+                    glib::spawn_future_local(async move {
+                        match rx.recv().await {
+                            Ok(Ok(())) => {
+                                // The Actions tab looks through whichever gh
+                                // account was just chosen, so it has to be
+                                // asked again.
+                                this.refresh_ci_availability();
+                                this.reload();
+                            }
+                            Ok(Err(error)) => dialogs::error(
+                                &this.window,
+                                "Could not save the settings",
+                                &error,
+                                None,
+                            ),
+                            Err(_) => {}
+                        }
+                    });
+                }),
+            );
+        });
     }
 
     /// Offer to run a workflow: pick one, fill in what it declares, dispatch.
@@ -739,10 +878,16 @@ impl Window {
     /// covered by tests and by watching a real run instead.
     #[cfg(feature = "memprobe")]
     pub fn ci_demo(self: &Rc<Self>, what: &str) {
-        self.bottom_stack.set_visible_child_name("actions");
         match what {
-            "dispatch" => self.open_run_workflow(),
-            _ => self.start_ci_session(),
+            "settings" => self.open_repo_settings(),
+            "dispatch" => {
+                self.bottom_stack.set_visible_child_name("actions");
+                self.open_run_workflow();
+            }
+            _ => {
+                self.bottom_stack.set_visible_child_name("actions");
+                self.start_ci_session();
+            }
         }
     }
 
@@ -1702,6 +1847,7 @@ impl Window {
             }),
             // Straight from the dropdown: the remote and branch are the ones the
             // dialog would have offered anyway, so asking again adds nothing.
+            "repo-settings" => self.open_repo_settings(),
             "pull-merge" => self.pull_now(false, false),
             "pull-rebase" => self.pull_now(true, false),
             "pull-ff" => self.pull_now(false, true),

@@ -66,7 +66,13 @@ fn main() -> glib::ExitCode {
         );
 
         let shared = Rc::new(RefCell::new(Some(session)));
-        let pane = ActionsPane::new(Rc::clone(&shared), Rc::new(|| {}), Rc::new(|| {}));
+        let pane = ActionsPane::new(
+            Rc::clone(&shared),
+            Rc::new(|| {}),
+            Rc::new(|| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+        );
         pane.set_status("Deploy #77 — following");
         pane.set_subtitle("fix(deploy): env_get không được fail");
         pane.refresh();

@@ -11,6 +11,7 @@ pub mod blame;
 pub mod create;
 pub mod diff;
 pub mod explain;
+pub mod identity;
 pub mod log;
 pub mod patch;
 pub mod rebase;

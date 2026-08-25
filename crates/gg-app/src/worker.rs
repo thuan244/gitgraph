@@ -8,8 +8,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gg_core::ci::{Dispatch, Gh, Run, Snapshot, Workflow};
+use gg_core::ci::{Dispatch, Gh, Run, RunSummary, Snapshot, Workflow};
 use gg_core::git::actions::{self, ActionOutput, GitAction};
+use gg_core::git::identity::{self, Effective, Identity, SshKey};
 use gg_core::git::{diff, log, patch};
 
 use crate::ui::DiffSide;
@@ -236,6 +237,17 @@ pub fn ci_ready(path: PathBuf) -> async_channel::Receiver<bool> {
     spawn(move || Gh::new(path).authenticated())
 }
 
+/// The most recent runs, for the picker.
+pub fn ci_recent_runs(
+    path: PathBuf,
+    branch: Option<String>,
+    limit: usize,
+) -> async_channel::Receiver<Result<Vec<RunSummary>, String>> {
+    spawn(move || {
+        Gh::new(path).recent_runs(branch.as_deref(), limit).map_err(|e| e.to_string())
+    })
+}
+
 /// The newest unfinished run on `branch`, if there is one.
 pub fn ci_active_run(
     path: PathBuf,
@@ -349,6 +361,38 @@ pub fn ci_dispatch(
             }
         }
         Ok(None)
+    })
+}
+
+// ---- which account a repository belongs to -------------------------------
+
+/// Everything the settings dialog needs: what the repository is acting as now,
+/// the keys on this machine, and the accounts gh knows.
+pub struct RepoAccount {
+    pub current: Effective,
+    pub keys: Vec<SshKey>,
+    pub accounts: Vec<String>,
+}
+
+pub fn repo_account(path: PathBuf) -> async_channel::Receiver<RepoAccount> {
+    spawn(move || {
+        let git = gg_core::Git::new(&path);
+        RepoAccount {
+            current: identity::read(&git),
+            keys: identity::ssh_keys(),
+            // Reading gh's accounts spawns gh, which is why this is off the
+            // main thread with the rest.
+            accounts: Gh::new(&path).accounts(),
+        }
+    })
+}
+
+pub fn set_repo_account(
+    path: PathBuf,
+    wanted: Identity,
+) -> async_channel::Receiver<Result<(), String>> {
+    spawn(move || {
+        identity::apply(&gg_core::Git::new(&path), &wanted).map_err(|e| e.to_string())
     })
 }
 

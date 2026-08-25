@@ -42,9 +42,15 @@ fn main() {
             let mut session = Session::new(snap.run.clone());
             let progress = session.apply(snap);
             report(&session);
-            println!("logs_ready     = {:?}", progress.logs_ready);
             println!("finished       = {:?}", progress.finished);
-            if let Some(&job) = progress.logs_ready.first() {
+            let done: Vec<u64> = session
+                .jobs()
+                .iter()
+                .filter(|j| j.phase == Phase::Done)
+                .map(|j| j.id)
+                .collect();
+            println!("jobs with logs = {done:?}");
+            if let Some(&job) = done.first() {
                 match gh.job_log(job) {
                     Err(e) => println!("job_log({job})  = ERROR {e}"),
                     Ok(text) => {
@@ -73,15 +79,9 @@ fn follow(gh: &Gh, run: gg_core::ci::Run) {
             }
         };
         let progress = session.apply(snap);
-        if round == 0 || !progress.logs_ready.is_empty() || progress.finished.is_some() {
+        if round == 0 || progress.finished.is_some() {
             println!("--- poll {round} ---");
             report(&session);
-        }
-        for job in &progress.logs_ready {
-            match gh.job_log(*job) {
-                Ok(text) => println!("  log ready: job {job}, {} bytes", text.len()),
-                Err(e) => println!("  log ready: job {job}, ERROR {e}"),
-            }
         }
         if let Some(outcome) = progress.finished {
             println!("FINISHED: {:?} (is_good={})", outcome, outcome.is_good());

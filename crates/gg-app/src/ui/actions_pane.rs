@@ -12,12 +12,24 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use gg_core::ci::{Conclusion, Job, Phase, Session};
+use gg_core::ci::{Conclusion, Job, Phase, RunSummary, Session};
 use gtk::prelude::*;
 use gtk::{glib, pango};
 
 /// Shared with the window, which owns the polling and writes the session.
 pub type SharedSession = Rc<RefCell<Option<Session>>>;
+
+/// What the run picker was asked for.
+pub enum RunChoice {
+    /// Follow, or read, this run.
+    Open(u64),
+    /// Widen the list past the branch in hand, or narrow it back.
+    Filter { branch_only: bool },
+}
+
+pub type OnPickRun = Rc<dyn Fn(RunChoice)>;
+/// Asked for the log of one job, when someone actually looks at it.
+pub type OnNeedLog = Rc<dyn Fn(u64)>;
 
 pub struct ActionsPane {
     pub root: gtk::Box,
@@ -37,6 +49,14 @@ pub struct ActionsPane {
     /// Set while the job list is being rebuilt, so that does not read as the
     /// user picking a row.
     filling: Cell<bool>,
+    /// The recent runs behind the picker, in the order it shows them.
+    runs: RefCell<Vec<RunSummary>>,
+    picker: gtk::DropDown,
+    /// Same guard as `filling`, for the run picker.
+    filling_runs: Cell<bool>,
+    /// Whether the list is narrowed to the branch in hand.
+    branch_only: Cell<bool>,
+    on_need_log: OnNeedLog,
 }
 
 impl ActionsPane {
@@ -44,6 +64,8 @@ impl ActionsPane {
         session: SharedSession,
         on_reload: Rc<dyn Fn()>,
         on_dispatch: Rc<dyn Fn()>,
+        on_pick_run: OnPickRun,
+        on_need_log: OnNeedLog,
     ) -> Rc<Self> {
         let reload = gtk::Button::builder()
             .child(&adw::ButtonContent::builder()
@@ -62,6 +84,12 @@ impl ActionsPane {
                 .build())
             .tooltip_text("Ask GitHub to run a workflow on this repository")
             .build();
+
+        // The recent runs. The one that just broke is usually the reason
+        // anybody opens this tab, and it is never the one still running.
+        let picker = gtk::DropDown::from_strings(&[]);
+        picker.set_tooltip_text(Some("Recent workflow runs"));
+        picker.set_visible(false);
 
         let status = gtk::Label::builder().xalign(0.0).build();
         status.add_css_class("dim-label");
@@ -96,6 +124,7 @@ impl ActionsPane {
         bar.set_visible(false);
         bar.append(&reload);
         bar.append(&dispatch);
+        bar.append(&picker);
         bar.append(&titles);
         bar.append(&open_button);
 
@@ -145,10 +174,33 @@ impl ActionsPane {
             open_button,
             showing: Cell::new(None),
             filling: Cell::new(false),
+            runs: RefCell::new(Vec::new()),
+            picker: picker.clone(),
+            filling_runs: Cell::new(false),
+            branch_only: Cell::new(true),
+            on_need_log,
         });
 
         reload.connect_clicked(move |_| on_reload());
         dispatch.connect_clicked(move |_| on_dispatch());
+
+        {
+            let this = Rc::clone(&pane);
+            picker.connect_selected_notify(move |picker| {
+                if this.filling_runs.get() {
+                    return;
+                }
+                let index = picker.selected() as usize;
+                let runs = this.runs.borrow();
+                match runs.get(index) {
+                    Some(run) => on_pick_run(RunChoice::Open(run.id)),
+                    // The entry past the end is the filter, not a run.
+                    None => on_pick_run(RunChoice::Filter {
+                        branch_only: !this.branch_only.get(),
+                    }),
+                }
+            });
+        }
 
         {
             let this = Rc::clone(&pane);
@@ -198,6 +250,43 @@ impl ActionsPane {
         self.open_button.set_visible(false);
         self.subtitle.set_text("");
         self.status.set_text("No run being followed.");
+    }
+
+    /// Put the recent runs behind the picker.
+    ///
+    /// `branch` is the branch the list was narrowed to, if it was. The last
+    /// entry is not a run: it is the way to widen the list, or narrow it again.
+    pub fn set_runs(&self, runs: Vec<RunSummary>, branch: Option<&str>, selected: Option<u64>) {
+        self.branch_only.set(branch.is_some());
+
+        let mut labels: Vec<String> = runs.iter().map(describe_run).collect();
+        labels.push(match branch {
+            Some(_) => "\u{2026} show every branch".to_string(),
+            None => "\u{2026} only this branch".to_string(),
+        });
+
+        let index = selected
+            .and_then(|id| runs.iter().position(|r| r.id == id))
+            .unwrap_or(0);
+
+        self.filling_runs.set(true);
+        let borrowed: Vec<&str> = labels.iter().map(String::as_str).collect();
+        self.picker.set_model(Some(&gtk::StringList::new(&borrowed)));
+        self.picker.set_selected(index as u32);
+        self.filling_runs.set(false);
+
+        self.picker.set_visible(!runs.is_empty());
+        *self.runs.borrow_mut() = runs;
+    }
+
+    /// Move the picker onto a run without asking the window to open it again.
+    pub fn mark_run(&self, id: u64) {
+        let index = self.runs.borrow().iter().position(|r| r.id == id);
+        if let Some(index) = index {
+            self.filling_runs.set(true);
+            self.picker.set_selected(index as u32);
+            self.filling_runs.set(false);
+        }
     }
 
     pub fn set_status(&self, text: &str) {
@@ -266,6 +355,16 @@ impl ActionsPane {
         let text = match session.log(job_id) {
             Some(text) => text.to_string(),
             None => {
+                // Nobody downloads a log until somebody reads it.
+                //
+                // Asked for on the next turn of the loop, not here: this runs
+                // inside a borrow of the session, and the window answers by
+                // borrowing the same cell mutably. Calling straight through
+                // panicked the moment a finished run was opened.
+                if session.jobs().iter().any(|j| j.id == job_id && j.phase == Phase::Done) {
+                    let ask = Rc::clone(&self.on_need_log);
+                    glib::idle_add_local_once(move || ask(job_id));
+                }
                 let job = session.jobs().iter().find(|j| j.id == job_id);
                 match job.map(|j| j.phase) {
                     Some(Phase::Done) => "Fetching the log\u{2026}".to_string(),
@@ -291,6 +390,37 @@ impl ActionsPane {
         let adjustment = self.log_scroller.vadjustment();
         glib::idle_add_local_once(move || adjustment.set_value(adjustment.upper()));
     }
+}
+
+/// One line for the run picker: how it went, which workflow, which branch, when.
+fn describe_run(run: &RunSummary) -> String {
+    let mark = match (run.phase, &run.conclusion) {
+        (Phase::Done, Some(c)) if c.is_good() => "\u{2713}",
+        (Phase::Done, Some(_)) => "\u{2717}",
+        (Phase::Running, _) => "\u{25b6}",
+        _ => "\u{00b7}",
+    };
+    let mut out = format!("{mark} #{} {}", run.number, run.workflow);
+    if !run.branch.is_empty() {
+        out.push_str(&format!("  \u{00b7}  {}", run.branch));
+    }
+    if let Some(ago) = ago(&run.created_at) {
+        out.push_str(&format!("  \u{00b7}  {ago}"));
+    }
+    out
+}
+
+/// How long ago, coarsely. Exactness is not the point; "which of these is the
+/// one I just broke" is.
+fn ago(timestamp: &str) -> Option<String> {
+    let then = parse_utc(timestamp)?;
+    let secs = now_utc()?.saturating_sub(then);
+    Some(match secs {
+        0..=89 => "just now".to_string(),
+        90..=5399 => format!("{}m ago", secs / 60),
+        5400..=86399 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86_400),
+    })
 }
 
 fn phase_icon(phase: Phase, conclusion: Option<&Conclusion>) -> (&'static str, &'static str) {

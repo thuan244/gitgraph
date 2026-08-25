@@ -1,7 +1,7 @@
 %global appid dev.nwgg.GitGraph
 
 Name:           nw-git-graph
-Version:        0.10.0
+Version:        0.11.0
 Release:        1%{?dist}
 Summary:        Native commit-graph browser for Git
 
@@ -68,6 +68,16 @@ appstreamcli validate --no-net \
 %{_datadir}/metainfo/%{appid}.metainfo.xml
 
 %changelog
+* Tue Aug 25 2026 nw-git-graph <vibecode.nws@gmail.com> - 0.11.0-1
+- The Actions tab holds the five most recent runs, so the build that just broke
+  can be read. Narrowed to the branch in hand, with a way to widen it. A run
+  already finished when opened is never announced as news, and logs are fetched
+  when someone looks at one rather than downloaded wholesale
+- Repository Settings: which account a repository belongs to - the name on the
+  commit, the SSH key that pushes, and the gh account the Actions tab looks
+  through, set together and written to the repository's own .git/config so the
+  terminal agrees. It says whether each value is set here or inherited
+
 * Sun Aug 23 2026 nw-git-graph <vibecode.nws@gmail.com> - 0.10.0-1
 - Reset the current branch onto another branch, from the branch itself rather
   than only from a commit. Soft, mixed and hard, on local branches and on

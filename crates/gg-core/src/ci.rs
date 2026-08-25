@@ -30,6 +30,11 @@ use std::process::{Command, Stdio};
 pub const JQ_WORKFLOWS: &str =
     ".[] | [(.id|tostring), .name, .path, .state] | join(\"\\u001f\")";
 
+/// Ask `gh` for a list of runs, newest first.
+pub const JQ_RUNS: &str = ".[] | [(.databaseId|tostring), (.number|tostring), \
+     (.workflowName // \"\"), (.headBranch // \"\"), .status, (.conclusion // \"\"), \
+     (.displayTitle // \"\"), (.createdAt // \"\")] | join(\"\\u001f\")";
+
 /// Ask `gh` for the newest run that has not finished.
 ///
 /// A named constant so it can be run against captured JSON by `jq` in the
@@ -195,6 +200,58 @@ pub struct Run {
     pub url: String,
 }
 
+/// A run as it appears in a list: enough to name it and say how it went.
+///
+/// Deliberately not [`Run`]. A `Run` is built from `JQ_SNAPSHOT`, which has no
+/// `headBranch` and no `createdAt`; widening `Run` to carry them would mean
+/// every snapshot producing a `Run` with two fields permanently empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSummary {
+    pub id: u64,
+    pub number: u64,
+    pub workflow: String,
+    pub branch: String,
+    pub phase: Phase,
+    pub conclusion: Option<Conclusion>,
+    pub title: String,
+    pub created_at: String,
+}
+
+impl RunSummary {
+    /// How this run turned out, or where it has got to.
+    pub fn state(&self) -> &str {
+        match (self.phase, &self.conclusion) {
+            (Phase::Done, Some(c)) => c.describe(),
+            (Phase::Done, None) => "finished",
+            (Phase::Running, _) => "running",
+            (Phase::Queued, _) => "queued",
+        }
+    }
+}
+
+/// Read the output of [`JQ_RUNS`]. Split out from the call so it can be tested
+/// against captured output.
+pub fn parse_runs(text: &str) -> Vec<RunSummary> {
+    text.lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split(SEP).collect();
+            if f.len() < 8 {
+                return None;
+            }
+            Some(RunSummary {
+                id: f[0].parse().ok()?,
+                number: f[1].parse().unwrap_or(0),
+                workflow: f[2].to_string(),
+                branch: f[3].to_string(),
+                phase: Phase::parse(f[4]),
+                conclusion: Conclusion::parse(f[5]),
+                title: f[6].to_string(),
+                created_at: f[7].to_string(),
+            })
+        })
+        .collect()
+}
+
 /// One reading of a run: where it is, and where each of its jobs is.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
@@ -207,11 +264,55 @@ pub struct Snapshot {
 /// `gh`, pointed at one repository.
 pub struct Gh {
     repo: PathBuf,
+    /// The account this repository was assigned, if any.
+    account: Option<String>,
 }
 
 impl Gh {
     pub fn new(repo: impl Into<PathBuf>) -> Gh {
-        Gh { repo: repo.into() }
+        let repo = repo.into();
+        // Read once, here, rather than on every call: it is a git config read,
+        // which is cheap, but there is no reason to do it four times a poll.
+        let account = crate::git::identity::gh_account(&crate::Git::new(&repo));
+        Gh { repo, account }
+    }
+
+    /// Ignore whatever the repository was assigned. Used by the account lookup
+    /// itself, which must not try to authenticate as the account it is looking
+    /// up.
+    fn unassigned(repo: &Path) -> Gh {
+        Gh { repo: repo.to_path_buf(), account: None }
+    }
+
+    /// Every account `gh` is logged in to.
+    pub fn accounts(&self) -> Vec<String> {
+        let out = Gh::unassigned(&self.repo)
+            .command(&["auth", "status"])
+            .output()
+            .ok();
+        let Some(out) = out else { return Vec::new() };
+        // gh prints its status for humans, and the same text goes to stderr on
+        // some paths, so both are read.
+        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+        parse_accounts(&text)
+    }
+
+    /// The token for the assigned account, read out of gh's own keyring.
+    ///
+    /// Not `gh auth switch`: that changes which account every other program on
+    /// the machine is using, which is far too much to do on someone's behalf
+    /// because they opened a repository. This affects one invocation.
+    fn token(&self) -> Option<String> {
+        let account = self.account.as_ref()?;
+        let out = Gh::unassigned(&self.repo)
+            .command(&["auth", "token", "--user", account])
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|t| !t.is_empty())
     }
 
     pub fn path(&self) -> &Path {
@@ -240,6 +341,9 @@ impl Gh {
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .env("GH_PAGER", "cat");
+        if let Some(token) = self.token() {
+            c.env("GH_TOKEN", token);
+        }
         c.stdin(Stdio::null());
         c
     }
@@ -290,6 +394,31 @@ impl Gh {
         Ok(parse_run(text.trim()))
     }
 
+    /// The most recent runs, newest first.
+    ///
+    /// `branch` narrows to one branch; `None` takes the whole repository. Both
+    /// are wanted: the run you are waiting for is nearly always on the branch
+    /// you are standing on, and the one that just broke may not be.
+    pub fn recent_runs(
+        &self,
+        branch: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RunSummary>, CiError> {
+        let limit = limit.to_string();
+        let mut args: Vec<&str> = vec!["run", "list", "--limit", &limit];
+        if let Some(branch) = branch {
+            args.push("--branch");
+            args.push(branch);
+        }
+        args.extend([
+            "--json",
+            "databaseId,number,workflowName,headBranch,status,conclusion,displayTitle,createdAt",
+            "--jq",
+            JQ_RUNS,
+        ]);
+        Ok(parse_runs(&self.text(&args)?))
+    }
+
     /// Where the run is now, and where each job and step is.
     pub fn snapshot(&self, run_id: u64) -> Result<Snapshot, CiError> {
         let id = run_id.to_string();
@@ -315,6 +444,24 @@ impl Gh {
         let id = job_id.to_string();
         self.text(&["run", "view", "--job", &id, "--log"])
     }
+}
+
+/// Pull the account names out of `gh auth status`.
+///
+/// gh has no machine-readable form of this, so its human output is read. Only
+/// the shape it has committed to in its own help text is relied on — the line
+/// naming an account — and anything else is ignored.
+pub fn parse_accounts(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.split(" account ").nth(1) else { continue };
+        let Some(name) = rest.split_whitespace().next() else { continue };
+        let name = name.to_string();
+        if !name.is_empty() && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
 }
 
 // ---- parsing -------------------------------------------------------------
@@ -387,9 +534,8 @@ pub fn parse_snapshot(text: &str) -> Option<Snapshot> {
 /// What a poll turned up.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Progress {
-    /// Jobs that have just finished and whose logs can now be read.
-    pub logs_ready: Vec<u64>,
-    /// Set once the run itself is over, whatever the outcome.
+    /// Set once the run itself is over, whatever the outcome. Only ever on the
+    /// poll that saw it end: a run already over when opened says nothing.
     pub finished: Option<Conclusion>,
 }
 
@@ -409,14 +555,21 @@ pub struct Session {
 }
 
 impl Session {
+    /// Follow a run.
+    ///
+    /// A run that is *already* over when it is opened counts as finished from
+    /// the start and is never announced. Reading yesterday's failed deploy must
+    /// not put "deploy failed" on the desktop as though it had just happened.
     pub fn new(run: Run) -> Session {
-        Session {
-            run,
-            jobs: Vec::new(),
-            logs: HashMap::new(),
-            requested: Vec::new(),
-            finished: None,
-        }
+        let finished = (run.phase == Phase::Done)
+            .then(|| run.conclusion.clone().unwrap_or(Conclusion::Neutral));
+        Session { run, jobs: Vec::new(), logs: HashMap::new(), requested: Vec::new(), finished }
+    }
+
+    /// Whether this run was over before it was opened, so nothing about it is
+    /// worth interrupting anyone for.
+    pub fn was_over_when_opened(&self) -> bool {
+        self.jobs.is_empty() && self.finished.is_some()
     }
 
     pub fn run(&self) -> &Run {
@@ -444,17 +597,6 @@ impl Session {
     /// poll until the window closed.
     pub fn apply(&mut self, snapshot: Snapshot) -> Progress {
         let mut progress = Progress::default();
-
-        for job in &snapshot.jobs {
-            if job.phase == Phase::Done
-                && !self.logs.contains_key(&job.id)
-                && !self.requested.contains(&job.id)
-            {
-                self.requested.push(job.id);
-                progress.logs_ready.push(job.id);
-            }
-        }
-
         self.run = snapshot.run;
         self.jobs = snapshot.jobs;
 
@@ -467,6 +609,21 @@ impl Session {
         }
 
         progress
+    }
+
+    /// Claim the job's log for fetching, once.
+    ///
+    /// Logs are read when someone looks at them rather than downloaded wholesale
+    /// as jobs finish: a run with ten jobs is several megabytes, and a person
+    /// reading why a deploy broke wants one of them.
+    pub fn request_log(&mut self, job_id: u64) -> bool {
+        let job_is_over =
+            self.jobs.iter().any(|j| j.id == job_id && j.phase == Phase::Done);
+        if !job_is_over || self.logs.contains_key(&job_id) || self.requested.contains(&job_id) {
+            return false;
+        }
+        self.requested.push(job_id);
+        true
     }
 
     pub fn store_log(&mut self, job_id: u64, text: String) {

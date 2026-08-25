@@ -3,7 +3,7 @@
 //! Everything here works on snapshots handed to the session by hand, which is
 //! the point of keeping the decisions out of the code that talks to gh.
 
-use gg_core::ci::{Conclusion, Phase, Session, Snapshot, parse_snapshot};
+use gg_core::ci::{Conclusion, Phase, Session, Snapshot, parse_runs, parse_snapshot};
 
 const US: char = '\u{1f}';
 
@@ -85,33 +85,31 @@ fn a_name_containing_a_tab_or_a_comma_survives() {
 }
 
 #[test]
-fn a_log_becomes_available_once_per_job_and_only_when_it_is_done() {
+fn a_log_is_claimed_once_and_only_for_a_job_that_has_finished() {
     let mut session = Session::new(snapshot("in_progress", "", &[]).run);
-
-    // Nothing finished yet: nothing to fetch.
-    let p = session.apply(snapshot(
+    session.apply(snapshot(
         "in_progress",
         "",
         &[("build", "in_progress", ""), ("deploy", "queued", "")],
     ));
-    assert!(p.logs_ready.is_empty());
-    assert_eq!(p.finished, None);
 
-    // build finishes while the run carries on: its log is readable now.
-    let p = session.apply(snapshot(
+    // Nothing has finished, so there is no log to fetch for either of them.
+    assert!(!session.request_log(100), "a running job has no log yet");
+    assert!(!session.request_log(101), "nor does a queued one");
+    assert!(!session.request_log(999), "nor does a job that does not exist");
+
+    session.apply(snapshot(
         "in_progress",
         "",
         &[("build", "completed", "success"), ("deploy", "in_progress", "")],
     ));
-    assert_eq!(p.logs_ready, vec![100]);
+    assert!(session.request_log(100), "build has finished, so its log can be read");
+    // Claiming twice would start a second download of the same thing.
+    assert!(!session.request_log(100));
 
-    // Polling again must not ask for the same log a second time.
-    let p = session.apply(snapshot(
-        "in_progress",
-        "",
-        &[("build", "completed", "success"), ("deploy", "in_progress", "")],
-    ));
-    assert!(p.logs_ready.is_empty());
+    session.store_log(100, "output".to_string());
+    assert_eq!(session.log(100), Some("output"));
+    assert!(!session.request_log(100), "already held");
 }
 
 #[test]
@@ -396,4 +394,147 @@ on:
     inputs: { tag: { description: x } }
 ";
     assert_eq!(parse_dispatch(yaml), Dispatch::Unreadable);
+}
+
+
+// ---- opening a run that is already over ---------------------------------
+
+#[test]
+fn a_run_already_over_when_opened_is_never_announced() {
+    // The case this guards: reading yesterday's failed deploy out of the recent
+    // list must not put "deploy failed" on the desktop as though it had just
+    // happened. That is a false alarm from the one feature whose whole job is
+    // to be trusted when it interrupts you.
+    let finished = snapshot("completed", "failure", &[("deploy", "completed", "failure")]);
+    let mut session = Session::new(finished.run.clone());
+
+    assert_eq!(session.finished(), Some(&Conclusion::Failure), "it knows how it went");
+    assert!(session.was_over_when_opened());
+
+    let progress = session.apply(finished);
+    assert_eq!(progress.finished, None, "but there is nothing to announce");
+    assert_eq!(session.finished(), Some(&Conclusion::Failure));
+}
+
+#[test]
+fn a_run_that_ends_while_being_watched_is_announced_once() {
+    let mut session = Session::new(snapshot("in_progress", "", &[]).run);
+    assert!(!session.was_over_when_opened());
+
+    let still = session.apply(snapshot("in_progress", "", &[("deploy", "in_progress", "")]));
+    assert_eq!(still.finished, None);
+
+    let ended = session.apply(snapshot(
+        "completed",
+        "failure",
+        &[("deploy", "completed", "failure")],
+    ));
+    assert_eq!(ended.finished, Some(Conclusion::Failure), "the transition is the news");
+
+    let again = session.apply(snapshot(
+        "completed",
+        "failure",
+        &[("deploy", "completed", "failure")],
+    ));
+    assert_eq!(again.finished, None, "a late poll must not announce it twice");
+}
+
+// ---- the recent-runs list ------------------------------------------------
+
+#[test]
+fn reads_a_list_of_runs() {
+    let text = [
+        line(&["1", "3079", "CI", "develop", "completed", "failure", "fix: x", "2026-08-25T05:48:27Z"]),
+        line(&["2", "460", "Build & Deploy PROD", "main", "in_progress", "", "deploy", "2026-08-25T04:56:40Z"]),
+    ]
+    .join("\n");
+
+    let runs = parse_runs(&text);
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].id, 1);
+    assert_eq!(runs[0].number, 3079);
+    assert_eq!(runs[0].branch, "develop");
+    assert_eq!(runs[0].conclusion, Some(Conclusion::Failure));
+    assert_eq!(runs[0].state(), "failed");
+    assert_eq!(runs[1].workflow, "Build & Deploy PROD", "an ampersand is not a separator");
+    assert_eq!(runs[1].phase, Phase::Running);
+    assert_eq!(runs[1].state(), "running");
+}
+
+#[test]
+fn a_malformed_run_line_is_dropped_rather_than_half_read() {
+    assert!(parse_runs("").is_empty());
+    assert!(parse_runs("nonsense").is_empty());
+    assert!(parse_runs(&line(&["1", "2", "CI"])).is_empty(), "too few fields");
+}
+
+#[test]
+fn the_run_list_filter_feeds_the_parser() {
+    // Same end-to-end check as the snapshot filter: jq's real output, read by
+    // the real parser, over a response captured from GitHub.
+    let Some(text) = jq(gg_core::ci::JQ_RUNS, "gh_runs.json") else {
+        eprintln!("skipped: jq is not installed");
+        return;
+    };
+
+    let runs = parse_runs(&text);
+    assert_eq!(runs.len(), 4, "got {runs:?}");
+    assert_eq!(runs[0].number, 3079);
+    assert_eq!(runs[0].workflow, "CI");
+    assert_eq!(runs[0].branch, "develop");
+    assert_eq!(runs[0].phase, Phase::Done);
+    assert_eq!(runs[0].conclusion, Some(Conclusion::Failure));
+    assert!(runs[0].created_at.starts_with("2026-"));
+    // The workflow name with an ampersand in it survives the round trip.
+    assert!(runs.iter().any(|r| r.workflow == "Build & Deploy PROD"));
+}
+
+// ---- gh accounts ---------------------------------------------------------
+
+use gg_core::ci::parse_accounts;
+
+#[test]
+fn reads_the_accounts_out_of_gh_auth_status() {
+    // Captured verbatim from `gh auth status` on the machine this was built for.
+    let one = "github.com\n  \u{2713} Logged in to github.com account newwayrealty (keyring)\n  \
+               - Active account: true\n  - Git operations protocol: ssh\n  \
+               - Token: gho_************************************\n  \
+               - Token scopes: 'gist', 'read:org', 'repo'\n";
+    assert_eq!(parse_accounts(one), vec!["newwayrealty"]);
+
+    // Two accounts on one host, which is the case this feature exists for.
+    let two = "github.com\n  \u{2713} Logged in to github.com account newwayrealty (keyring)\n  \
+               - Active account: true\n  \u{2713} Logged in to github.com account thuan244 (keyring)\n  \
+               - Active account: false\n";
+    assert_eq!(parse_accounts(two), vec!["newwayrealty", "thuan244"]);
+}
+
+#[test]
+fn says_nothing_rather_than_guessing_when_gh_is_not_logged_in() {
+    let none = "You are not logged into any GitHub hosts. To log in, run: gh auth login\n";
+    assert!(parse_accounts(none).is_empty());
+    assert!(parse_accounts("").is_empty());
+    // A duplicate line must not produce the account twice in the picker.
+    let repeated = "  \u{2713} Logged in to github.com account bob (keyring)\n                      \u{2713} Logged in to github.com account bob (oauth_token)\n";
+    assert_eq!(parse_accounts(repeated), vec!["bob"]);
+
+    // The name has to be preceded by the word "account" with a space before it,
+    // as gh writes it; a line that merely contains the word does not count.
+    assert!(parse_accounts("account bob\n").is_empty());
+}
+
+#[test]
+fn finds_the_account_actually_logged_in_here() {
+    // Not a fixture: whatever gh really reports on this machine. Skipped where
+    // gh is absent so the suite still runs.
+    if !gg_core::ci::Gh::installed() {
+        eprintln!("skipped: gh is not installed");
+        return;
+    }
+    let gh = gg_core::ci::Gh::new(env!("CARGO_MANIFEST_DIR"));
+    if !gh.authenticated() {
+        eprintln!("skipped: gh is not logged in");
+        return;
+    }
+    assert!(!gh.accounts().is_empty(), "logged in, so at least one account must be listed");
 }
